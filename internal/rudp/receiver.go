@@ -9,11 +9,12 @@ import (
 const startBodySize = 8 + sha256.Size
 
 type receiver struct {
-	active   bool
-	id       [16]byte
-	fileSize uint64
-	fileHash [sha256.Size]byte
-	next     uint32 // First missing chunk.
+	active     bool
+	transferID [16]byte
+	fileSize   uint64
+	fileHash   [sha256.Size]byte
+	next       uint32 // First missing chunk.
+	file       *os.File
 }
 
 // The return flag tells the caller whether to send READY.
@@ -28,12 +29,12 @@ func (r *receiver) handleStart(p packet) (packet, bool) {
 
 	if r.active {
 		// If READY was lost, answer the matching retry and keep our progress.
-		if p.id != r.id || fileSize != r.fileSize || fileHash != r.fileHash {
+		if p.transferID != r.transferID || fileSize != r.fileSize || fileHash != r.fileHash {
 			return packet{}, false
 		}
 	} else {
 		r.active = true
-		r.id = p.id
+		r.transferID = p.transferID
 		r.fileSize = fileSize
 		r.fileHash = fileHash
 		r.next = 0

@@ -34,10 +34,10 @@ const (
 // ACK confirms chunks below seq. Bitmap bit i confirms seq+i (LSB first).
 // Bit 0 stays clear.
 type packet struct {
-	kind kind     // Byte 0.
-	id   [16]byte // Bytes 1–16. Random ID shared by all packets in a transfer.
-	seq  uint32   // Bytes 17–20. DATA index, ACK first missing index, zero otherwise.
-	body []byte   // Byte 25 onward.
+	kind       kind     // Byte 0.
+	transferID [16]byte // Bytes 1–16. Random ID shared by all packets in a transfer.
+	seq        uint32   // Bytes 17–20. DATA index, ACK first missing index, zero otherwise.
+	body       []byte   // Byte 25 onward.
 }
 
 func marshalPacket(p packet) ([]byte, error) {
@@ -47,7 +47,7 @@ func marshalPacket(p packet) ([]byte, error) {
 
 	buf := make([]byte, headerSize+len(p.body))
 	buf[0] = byte(p.kind)
-	copy(buf[1:17], p.id[:])
+	copy(buf[1:17], p.transferID[:])
 	binary.BigEndian.PutUint32(buf[17:21], p.seq)
 	copy(buf[headerSize:], p.body)
 
@@ -71,7 +71,7 @@ func unmarshalPacket(buf []byte) (packet, error) {
 		seq:  binary.BigEndian.Uint32(buf[17:21]),
 		body: bytes.Clone(buf[headerSize:]),
 	}
-	copy(p.id[:], buf[1:17])
+	copy(p.transferID[:], buf[1:17])
 	return p, nil
 }
 

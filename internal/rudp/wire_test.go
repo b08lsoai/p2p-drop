@@ -8,8 +8,8 @@ import (
 const exampleDatagram = "03000102030405060708090a0b0c0d0e0f00000002c21a5b70414243"
 
 func TestMarshalPacket(t *testing.T) {
-	id := [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-	buf, err := marshalPacket(packet{kind: data, id: id, seq: 2, body: []byte("ABC")})
+	transferID := [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	buf, err := marshalPacket(packet{kind: data, transferID: transferID, seq: 2, body: []byte("ABC")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,8 +37,8 @@ func TestUnmarshalPacket(t *testing.T) {
 
 	// Simulate reusing the UDP read buffer for the next datagram.
 	buf[headerSize] = 'Z'
-	wantID := [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-	if got.kind != data || got.id != wantID || got.seq != 2 || string(got.body) != "ABC" {
+	wantTransferID := [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	if got.kind != data || got.transferID != wantTransferID || got.seq != 2 || string(got.body) != "ABC" {
 		t.Fatalf("unexpected packet: %+v", got)
 	}
 }
