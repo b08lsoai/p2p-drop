@@ -19,7 +19,8 @@ type receiver struct {
 	transferID  [16]byte
 	fileSize    uint64
 	fileHash    [sha256.Size]byte
-	next        uint32 // First missing chunk.
+	next        uint32              // First missing chunk.
+	savedAhead  map[uint32]struct{} // Indexes already written beyond next.
 	file        *os.File
 	finishReply packet // Cached DONE or REJECTED for retries.
 }
@@ -133,18 +134,37 @@ func (r *receiver) handleData(p packet) (packet, bool, error) {
 		return packet{}, false, nil
 	}
 
+	_, alreadySaved := r.savedAhead[p.seq]
+	if p.seq < r.next || p.seq-r.next >= sackBits || alreadySaved {
+		return r.ackPacket(), true, nil
+	}
+
+	offset := uint64(p.seq) * chunkSize
+	if offset >= r.fileSize || uint64(len(p.body)) != min(chunkSize, r.fileSize-offset) {
+		return packet{}, false, nil
+	}
+	if r.file == nil {
+		return packet{}, false, fmt.Errorf("write chunk %d: receiver file is not open", p.seq)
+	}
+	if _, err := r.file.WriteAt(p.body, int64(offset)); err != nil {
+		return packet{}, false, fmt.Errorf("write chunk %d: %w", p.seq, err)
+	}
+
 	if p.seq == r.next {
-		offset := uint64(p.seq) * chunkSize
-		if offset >= r.fileSize || uint64(len(p.body)) != min(chunkSize, r.fileSize-offset) {
-			return packet{}, false, nil
-		}
-		if r.file == nil {
-			return packet{}, false, fmt.Errorf("write chunk %d: receiver file is not open", p.seq)
-		}
-		if _, err := r.file.WriteAt(p.body, int64(offset)); err != nil {
-			return packet{}, false, fmt.Errorf("write chunk %d: %w", p.seq, err)
-		}
 		r.next++
+		// Once the gap is filled, advance past chunks we already saved.
+		for {
+			if _, saved := r.savedAhead[r.next]; !saved {
+				break
+			}
+			delete(r.savedAhead, r.next)
+			r.next++
+		}
+	} else {
+		if r.savedAhead == nil {
+			r.savedAhead = make(map[uint32]struct{})
+		}
+		r.savedAhead[p.seq] = struct{}{}
 	}
 
 	return r.ackPacket(), true, nil
@@ -159,8 +179,7 @@ func (r *receiver) handleFinish(p packet) (packet, bool, error) {
 		return r.finishReply, true, nil
 	}
 
-	totalChunks := (r.fileSize + chunkSize - 1) / chunkSize
-	if uint64(r.next) != totalChunks {
+	if r.next != chunkCount(r.fileSize) {
 		return r.ackPacket(), true, nil
 	}
 	if r.file == nil {
@@ -190,10 +209,15 @@ func (r *receiver) handleFinish(p packet) (packet, bool, error) {
 }
 
 func (r *receiver) ackPacket() packet {
+	bitmap := make([]byte, bitmapSize)
+	for seq := range r.savedAhead {
+		bit := seq - r.next
+		bitmap[bit/8] |= 1 << (bit % 8)
+	}
 	return packet{
 		kind:       ack,
 		transferID: r.transferID,
 		seq:        r.next,
-		body:       make([]byte, bitmapSize),
+		body:       bitmap,
 	}
 }

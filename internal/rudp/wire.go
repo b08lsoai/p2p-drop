@@ -23,6 +23,10 @@ const startBodySize = 8 + sha256.Size
 // The final ACK carries the total chunk count in a uint32.
 const maxFileSize = math.MaxUint32 * chunkSize
 
+func chunkCount(fileSize uint64) uint32 {
+	return uint32((fileSize + chunkSize - 1) / chunkSize)
+}
+
 type kind byte
 
 // Transfer flow: START/READY, DATA/ACK, FINISH/DONE.
