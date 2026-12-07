@@ -7,14 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"os"
 	"time"
 )
-
-// START carries the 8-byte file size followed by its SHA-256 digest.
-const startBodySize = 8 + sha256.Size
 
 const finishLinger = 2 * time.Second
 
@@ -109,8 +105,7 @@ func (r *receiver) handleStart(p packet) (packet, bool) {
 	}
 
 	fileSize := binary.BigEndian.Uint64(p.body[:8])
-	// The final ACK must still fit the total chunk count in its uint32 seq.
-	if fileSize > math.MaxUint32*chunkSize {
+	if fileSize > maxFileSize {
 		return packet{}, false
 	}
 	var fileHash [sha256.Size]byte
