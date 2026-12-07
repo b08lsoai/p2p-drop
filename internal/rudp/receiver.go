@@ -24,6 +24,20 @@ type receiver struct {
 	finishReply packet // Cached DONE or REJECTED for retries.
 }
 
+func (r *receiver) handlePacket(p packet) (packet, bool, error) {
+	switch p.kind {
+	case start:
+		reply, shouldReply := r.handleStart(p)
+		return reply, shouldReply, nil
+	case data:
+		return r.handleData(p)
+	case finish:
+		return r.handleFinish(p)
+	default:
+		return packet{}, false, nil
+	}
+}
+
 // The return flag tells the caller whether to send READY.
 func (r *receiver) handleStart(p packet) (packet, bool) {
 	if p.kind != start || p.seq != 0 || len(p.body) != startBodySize {
