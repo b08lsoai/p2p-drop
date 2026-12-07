@@ -1,0 +1,119 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+
+	"p2p-drop/internal/rudp"
+)
+
+const (
+	usage               = "usage: p2p-drop <send|receive> [options]"
+	defaultSendAddr     = "127.0.0.1:8001"
+	defaultReceiverAddr = "127.0.0.1:8002"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	switch args[0] {
+	case "send":
+		return runSend(args[1:])
+	case "receive":
+		return runReceive(args[1:])
+	case "-h", "--help":
+		fmt.Println(usage)
+		return nil
+	default:
+		return fmt.Errorf("unknown command %q\n%s", args[0], usage)
+	}
+}
+
+func runSend(args []string) error {
+	flags := flag.NewFlagSet("p2p-drop send", flag.ContinueOnError)
+	filePath := flags.String("file", "", "file to send")
+	listenAddr := flags.String("listen", defaultSendAddr, "local UDP address")
+	peerAddr := flags.String("peer", defaultReceiverAddr, "receiver UDP address")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("send: unexpected argument %q", flags.Arg(0))
+	}
+	if *filePath == "" {
+		return errors.New("send: -file is required")
+	}
+
+	peer, err := net.ResolveUDPAddr("udp", *peerAddr)
+	if err != nil {
+		return fmt.Errorf("resolve receiver address: %w", err)
+	}
+	if peer.Port == 0 {
+		return errors.New("send: -peer must include a nonzero port")
+	}
+	file, err := os.Open(*filePath)
+	if err != nil {
+		return fmt.Errorf("open input file: %w", err)
+	}
+	defer file.Close()
+
+	conn, err := net.ListenPacket("udp", *listenAddr)
+	if err != nil {
+		return fmt.Errorf("open sending socket: %w", err)
+	}
+	defer conn.Close()
+
+	if err := rudp.Send(conn, peer, file); err != nil {
+		return err
+	}
+	fmt.Printf("Sent %s\n", *filePath)
+	return nil
+}
+
+func runReceive(args []string) error {
+	flags := flag.NewFlagSet("p2p-drop receive", flag.ContinueOnError)
+	outputPath := flags.String("out", "", "path for the received file")
+	listenAddr := flags.String("listen", defaultReceiverAddr, "local UDP address")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("receive: unexpected argument %q", flags.Arg(0))
+	}
+	if *outputPath == "" {
+		return errors.New("receive: -out is required")
+	}
+
+	conn, err := net.ListenPacket("udp", *listenAddr)
+	if err != nil {
+		return fmt.Errorf("open receiving socket: %w", err)
+	}
+	defer conn.Close()
+
+	// O_EXCL protects an existing output file from being overwritten.
+	file, err := os.OpenFile(*outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("create output file: %w", err)
+	}
+	fmt.Printf("Listening on %s\n", conn.LocalAddr())
+
+	if err := rudp.Receive(conn, file); err != nil {
+		return errors.Join(err, file.Close(), os.Remove(*outputPath))
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close output file: %w", err)
+	}
+	fmt.Printf("Received %s\n", *outputPath)
+	return nil
+}
