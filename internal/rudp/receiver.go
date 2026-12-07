@@ -3,6 +3,9 @@ package rudp
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
+	"math"
+	"os"
 )
 
 // START carries the 8-byte file size followed by its SHA-256 digest.
@@ -44,5 +47,33 @@ func (r *receiver) handleStart(p packet) (packet, bool) {
 		r.next = 0
 	}
 
-	return packet{kind: ready, id: r.id}, true
+	return packet{kind: ready, transferID: r.transferID}, true
+}
+
+// The return flag tells the caller whether to send ACK.
+func (r *receiver) handleData(p packet) (packet, bool, error) {
+	if p.kind != data || !r.active || p.transferID != r.transferID {
+		return packet{}, false, nil
+	}
+
+	if p.seq == r.next {
+		offset := uint64(p.seq) * chunkSize
+		if offset >= r.fileSize || uint64(len(p.body)) != min(chunkSize, r.fileSize-offset) {
+			return packet{}, false, nil
+		}
+		if r.file == nil {
+			return packet{}, false, fmt.Errorf("write chunk %d: receiver file is not open", p.seq)
+		}
+		if _, err := r.file.WriteAt(p.body, int64(offset)); err != nil {
+			return packet{}, false, fmt.Errorf("write chunk %d: %w", p.seq, err)
+		}
+		r.next++
+	}
+
+	return packet{
+		kind:       ack,
+		transferID: r.transferID,
+		seq:        r.next,
+		body:       make([]byte, bitmapSize),
+	}, true, nil
 }
