@@ -38,6 +38,27 @@ func (s *sender) startTransfer() error {
 	return nil
 }
 
+// Reuse the read buffer after sendChunk has received an ACK.
+func (s *sender) sendChunks() error {
+	if s.file == nil {
+		return errors.New("send DATA: input file is not open")
+	}
+
+	buf := make([]byte, chunkSize)
+	for offset := uint64(0); offset < s.fileSize; offset += chunkSize {
+		seq := uint32(offset / chunkSize)
+		// The last chunk may be shorter than the buffer.
+		chunk := buf[:min(chunkSize, s.fileSize-offset)]
+		if _, err := s.file.ReadAt(chunk, int64(offset)); err != nil {
+			return fmt.Errorf("read chunk %d: %w", seq, err)
+		}
+		if err := s.sendChunk(seq, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *sender) sendChunk(seq uint32, body []byte) error {
 	if len(body) == 0 || seq == math.MaxUint32 {
 		return fmt.Errorf("invalid DATA chunk %d with %d bytes", seq, len(body))
