@@ -24,6 +24,10 @@ func (r *receiver) handleStart(p packet) (packet, bool) {
 	}
 
 	fileSize := binary.BigEndian.Uint64(p.body[:8])
+	// The final ACK must still fit the total chunk count in its uint32 seq.
+	if fileSize > math.MaxUint32*chunkSize {
+		return packet{}, false
+	}
 	var fileHash [sha256.Size]byte
 	copy(fileHash[:], p.body[8:])
 
