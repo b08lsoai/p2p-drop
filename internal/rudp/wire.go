@@ -1,5 +1,12 @@
 package rudp
 
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+)
+
 const (
 	datagramSize = 1200
 	headerSize   = 25
@@ -31,4 +38,44 @@ type packet struct {
 	id   [16]byte // Bytes 1–16. Random ID shared by all packets in a transfer.
 	seq  uint32   // Bytes 17–20. DATA index, ACK first missing index, zero otherwise.
 	body []byte   // Byte 25 onward.
+}
+
+func marshalPacket(p packet) ([]byte, error) {
+	if len(p.body) > chunkSize {
+		return nil, fmt.Errorf("packet body is %d bytes, maximum is %d", len(p.body), chunkSize)
+	}
+
+	buf := make([]byte, headerSize+len(p.body))
+	buf[0] = byte(p.kind)
+	copy(buf[1:17], p.id[:])
+	binary.BigEndian.PutUint32(buf[17:21], p.seq)
+	copy(buf[headerSize:], p.body)
+
+	binary.BigEndian.PutUint32(buf[21:25], packetChecksum(buf))
+	return buf, nil
+}
+
+func unmarshalPacket(buf []byte) (packet, error) {
+	if len(buf) < headerSize || len(buf) > datagramSize {
+		return packet{}, fmt.Errorf("packet length is %d bytes, want %d–%d", len(buf), headerSize, datagramSize)
+	}
+
+	expected := binary.BigEndian.Uint32(buf[21:25])
+	actual := packetChecksum(buf)
+	if actual != expected {
+		return packet{}, fmt.Errorf("packet CRC32 mismatch: header has %08x, calculated %08x", expected, actual)
+	}
+
+	p := packet{
+		kind: kind(buf[0]),
+		seq:  binary.BigEndian.Uint32(buf[17:21]),
+		body: bytes.Clone(buf[headerSize:]),
+	}
+	copy(p.id[:], buf[1:17])
+	return p, nil
+}
+
+func packetChecksum(buf []byte) uint32 {
+	checksum := crc32.ChecksumIEEE(buf[:21])
+	return crc32.Update(checksum, crc32.IEEETable, buf[headerSize:])
 }
