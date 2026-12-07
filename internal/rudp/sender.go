@@ -28,6 +28,18 @@ type sender struct {
 	fileSize   uint64
 }
 
+// Send transfers one file and waits for DONE. The caller owns the socket and file.
+func Send(conn net.PacketConn, peer net.Addr, file *os.File) error {
+	s := sender{conn: conn, peer: peer, file: file}
+	if err := s.startTransfer(); err != nil {
+		return err
+	}
+	if err := s.sendChunks(); err != nil {
+		return err
+	}
+	return s.finishTransfer()
+}
+
 // startTransfer sends START up to five times, waiting up to 300 ms for READY each time.
 func (s *sender) startTransfer() error {
 	p, err := s.prepareStart()
