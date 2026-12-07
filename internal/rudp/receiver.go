@@ -1,9 +1,12 @@
 package rudp
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 )
@@ -12,12 +15,13 @@ import (
 const startBodySize = 8 + sha256.Size
 
 type receiver struct {
-	active     bool
-	transferID [16]byte
-	fileSize   uint64
-	fileHash   [sha256.Size]byte
-	next       uint32 // First missing chunk.
-	file       *os.File
+	active      bool
+	transferID  [16]byte
+	fileSize    uint64
+	fileHash    [sha256.Size]byte
+	next        uint32 // First missing chunk.
+	file        *os.File
+	finishReply packet // Cached DONE or REJECTED for retries.
 }
 
 // The return flag tells the caller whether to send READY.
@@ -70,10 +74,53 @@ func (r *receiver) handleData(p packet) (packet, bool, error) {
 		r.next++
 	}
 
+	return r.ackPacket(), true, nil
+}
+
+// The return flag tells the caller whether to send a reply.
+func (r *receiver) handleFinish(p packet) (packet, bool, error) {
+	if p.kind != finish || !r.active || p.transferID != r.transferID || p.seq != 0 || len(p.body) != 0 {
+		return packet{}, false, nil
+	}
+	if r.finishReply.kind != 0 {
+		return r.finishReply, true, nil
+	}
+
+	totalChunks := (r.fileSize + chunkSize - 1) / chunkSize
+	if uint64(r.next) != totalChunks {
+		return r.ackPacket(), true, nil
+	}
+	if r.file == nil {
+		return packet{}, false, errors.New("verify file: receiver file is not open")
+	}
+
+	hash := sha256.New()
+	expectedSize := int64(r.fileSize)
+	// Read one extra byte to detect a file longer than START advertised.
+	n, err := io.Copy(hash, io.NewSectionReader(r.file, 0, expectedSize+1))
+	if err != nil {
+		return packet{}, false, fmt.Errorf("hash received file: %w", err)
+	}
+	if n != expectedSize {
+		return packet{}, false, fmt.Errorf("read %d bytes from received file, want %d", n, expectedSize)
+	}
+	if !bytes.Equal(hash.Sum(nil), r.fileHash[:]) {
+		r.finishReply = packet{kind: rejected, transferID: r.transferID, body: []byte{0x01}}
+		return r.finishReply, true, nil
+	}
+	if err := r.file.Sync(); err != nil {
+		return packet{}, false, fmt.Errorf("save received file: %w", err)
+	}
+
+	r.finishReply = packet{kind: done, transferID: r.transferID}
+	return r.finishReply, true, nil
+}
+
+func (r *receiver) ackPacket() packet {
 	return packet{
 		kind:       ack,
 		transferID: r.transferID,
 		seq:        r.next,
 		body:       make([]byte, bitmapSize),
-	}, true, nil
+	}
 }
