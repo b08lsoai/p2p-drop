@@ -178,7 +178,7 @@ func (r *receiver) handleFinish(p packet) (packet, bool, error) {
 		return packet{}, false, fmt.Errorf("read %d bytes from received file, want %d", n, expectedSize)
 	}
 	if !bytes.Equal(hash.Sum(nil), r.fileHash[:]) {
-		r.finishReply = packet{kind: rejected, transferID: r.transferID, body: []byte{0x01}}
+		r.finishReply = packet{kind: rejected, transferID: r.transferID, body: []byte{hashMismatchReason}}
 		return r.finishReply, true, nil
 	}
 	if err := r.file.Sync(); err != nil {
