@@ -2,9 +2,11 @@ package rudp
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"math"
 )
 
 const (
@@ -14,6 +16,12 @@ const (
 	sackBits     = 128
 	bitmapSize   = sackBits / 8
 )
+
+// START carries the 8-byte file size followed by its SHA-256 digest.
+const startBodySize = 8 + sha256.Size
+
+// The final ACK carries the total chunk count in a uint32.
+const maxFileSize = math.MaxUint32 * chunkSize
 
 type kind byte
 
