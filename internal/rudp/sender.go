@@ -7,14 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"time"
 )
 
 const (
-	startAttempts     = 5
-	startReplyTimeout = 300 * time.Millisecond
+	sendAttempts = 5
+	replyTimeout = 300 * time.Millisecond
 )
 
 type sender struct {
@@ -27,38 +28,58 @@ type sender struct {
 
 // startTransfer sends START up to five times, waiting up to 300 ms for READY each time.
 func (s *sender) startTransfer() error {
-	if s.peer == nil {
-		return errors.New("send START: peer address is missing")
-	}
 	p, err := s.prepareStart()
 	if err != nil {
 		return err
 	}
-	// Encode once so every retry sends the same transfer ID and metadata.
+	if err := s.sendAndWait(p, ready, 0, 0); err != nil {
+		return fmt.Errorf("START handshake: %w", err)
+	}
+	return nil
+}
+
+func (s *sender) sendChunk(seq uint32, body []byte) error {
+	if len(body) == 0 || seq == math.MaxUint32 {
+		return fmt.Errorf("invalid DATA chunk %d with %d bytes", seq, len(body))
+	}
+
+	p := packet{kind: data, transferID: s.transferID, seq: seq, body: body}
+	// ACK carries the first missing index, so seq+1 confirms this chunk.
+	if err := s.sendAndWait(p, ack, seq+1, bitmapSize); err != nil {
+		return fmt.Errorf("send chunk %d: %w", seq, err)
+	}
+	return nil
+}
+
+func (s *sender) sendAndWait(p packet, wantKind kind, wantSeq uint32, wantBodySize int) error {
+	if s.peer == nil {
+		return errors.New("peer address is missing")
+	}
+	// Encode once so every retry sends the same bytes.
 	wire, err := marshalPacket(p)
 	if err != nil {
 		return err
 	}
 
 	buf := make([]byte, datagramSize+1)
-	// Clear the handshake deadline when this step ends.
+	// Clear the read deadline before the next exchange.
 	defer s.conn.SetReadDeadline(time.Time{})
-	for attempt := 0; attempt < startAttempts; attempt++ {
+	for attempt := 0; attempt < sendAttempts; attempt++ {
 		if _, err := s.conn.WriteTo(wire, s.peer); err != nil {
-			return fmt.Errorf("send START: %w", err)
+			return fmt.Errorf("write datagram: %w", err)
 		}
-		// Unrelated packets do not extend the wait for READY.
-		if err := s.conn.SetReadDeadline(time.Now().Add(startReplyTimeout)); err != nil {
-			return fmt.Errorf("set READY deadline: %w", err)
+		// Unrelated packets do not extend the wait for a reply.
+		if err := s.conn.SetReadDeadline(time.Now().Add(replyTimeout)); err != nil {
+			return fmt.Errorf("set reply deadline: %w", err)
 		}
 
 		for {
 			n, from, err := s.conn.ReadFrom(buf)
 			if errors.Is(err, os.ErrDeadlineExceeded) {
-				break // Retry the same START.
+				break // Retry the same packet.
 			}
 			if err != nil {
-				return fmt.Errorf("read READY: %w", err)
+				return fmt.Errorf("read reply: %w", err)
 			}
 			if from.String() != s.peer.String() {
 				continue
@@ -67,12 +88,13 @@ func (s *sender) startTransfer() error {
 			if err != nil {
 				continue
 			}
-			if reply.kind == ready && reply.transferID == s.transferID && reply.seq == 0 && len(reply.body) == 0 {
+			if reply.kind == wantKind && reply.transferID == p.transferID &&
+				reply.seq == wantSeq && len(reply.body) == wantBodySize {
 				return nil
 			}
 		}
 	}
-	return fmt.Errorf("waiting for READY after %d START attempts: %w", startAttempts, os.ErrDeadlineExceeded)
+	return fmt.Errorf("no matching reply after %d attempts: %w", sendAttempts, os.ErrDeadlineExceeded)
 }
 
 func (s *sender) prepareStart() (packet, error) {
