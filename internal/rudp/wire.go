@@ -36,6 +36,8 @@ const (
 	rejected kind = 0x07 // One reason byte. 0x01 means SHA-256 mismatch.
 )
 
+const hashMismatchReason byte = 0x01
+
 // One packet per UDP datagram. Multibyte integers are big-endian.
 // Bytes 21–24 carry the IEEE CRC32 of bytes 0–20 and the body.
 //

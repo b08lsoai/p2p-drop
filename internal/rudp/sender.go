@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	sendAttempts = 5
-	replyTimeout = 300 * time.Millisecond
+	sendAttempts       = 5
+	replyTimeout       = 300 * time.Millisecond
+	finishAttempts     = 30
+	finishReplyTimeout = time.Second
 )
 
 type sender struct {
@@ -32,7 +34,10 @@ func (s *sender) startTransfer() error {
 	if err != nil {
 		return err
 	}
-	if err := s.sendAndWait(p, ready, 0, 0); err != nil {
+	_, err = s.sendAndWait(p, sendAttempts, replyTimeout, func(reply packet) bool {
+		return reply.kind == ready && reply.seq == 0 && len(reply.body) == 0
+	})
+	if err != nil {
 		return fmt.Errorf("START handshake: %w", err)
 	}
 	return nil
@@ -66,32 +71,54 @@ func (s *sender) sendChunk(seq uint32, body []byte) error {
 
 	p := packet{kind: data, transferID: s.transferID, seq: seq, body: body}
 	// ACK carries the first missing index, so seq+1 confirms this chunk.
-	if err := s.sendAndWait(p, ack, seq+1, bitmapSize); err != nil {
+	_, err := s.sendAndWait(p, sendAttempts, replyTimeout, func(reply packet) bool {
+		return reply.kind == ack && reply.seq == seq+1 && len(reply.body) == bitmapSize
+	})
+	if err != nil {
 		return fmt.Errorf("send chunk %d: %w", seq, err)
 	}
 	return nil
 }
 
-func (s *sender) sendAndWait(p packet, wantKind kind, wantSeq uint32, wantBodySize int) error {
+func (s *sender) finishTransfer() error {
+	p := packet{kind: finish, transferID: s.transferID}
+	// File verification takes longer than acknowledging a chunk.
+	reply, err := s.sendAndWait(p, finishAttempts, finishReplyTimeout, func(reply packet) bool {
+		return reply.seq == 0 && ((reply.kind == done && len(reply.body) == 0) ||
+			(reply.kind == rejected && len(reply.body) == 1))
+	})
+	if err != nil {
+		return fmt.Errorf("FINISH handshake: %w", err)
+	}
+	if reply.kind == rejected {
+		if reply.body[0] == hashMismatchReason {
+			return errors.New("receiver rejected file: SHA-256 mismatch")
+		}
+		return fmt.Errorf("receiver rejected file with reason 0x%02x", reply.body[0])
+	}
+	return nil
+}
+
+func (s *sender) sendAndWait(p packet, attempts int, timeout time.Duration, acceptReply func(packet) bool) (packet, error) {
 	if s.peer == nil {
-		return errors.New("peer address is missing")
+		return packet{}, errors.New("peer address is missing")
 	}
 	// Encode once so every retry sends the same bytes.
 	wire, err := marshalPacket(p)
 	if err != nil {
-		return err
+		return packet{}, err
 	}
 
 	buf := make([]byte, datagramSize+1)
 	// Clear the read deadline before the next exchange.
 	defer s.conn.SetReadDeadline(time.Time{})
-	for attempt := 0; attempt < sendAttempts; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		if _, err := s.conn.WriteTo(wire, s.peer); err != nil {
-			return fmt.Errorf("write datagram: %w", err)
+			return packet{}, fmt.Errorf("write datagram: %w", err)
 		}
 		// Unrelated packets do not extend the wait for a reply.
-		if err := s.conn.SetReadDeadline(time.Now().Add(replyTimeout)); err != nil {
-			return fmt.Errorf("set reply deadline: %w", err)
+		if err := s.conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			return packet{}, fmt.Errorf("set reply deadline: %w", err)
 		}
 
 		for {
@@ -100,7 +127,7 @@ func (s *sender) sendAndWait(p packet, wantKind kind, wantSeq uint32, wantBodySi
 				break // Retry the same packet.
 			}
 			if err != nil {
-				return fmt.Errorf("read reply: %w", err)
+				return packet{}, fmt.Errorf("read reply: %w", err)
 			}
 			if from.String() != s.peer.String() {
 				continue
@@ -109,13 +136,12 @@ func (s *sender) sendAndWait(p packet, wantKind kind, wantSeq uint32, wantBodySi
 			if err != nil {
 				continue
 			}
-			if reply.kind == wantKind && reply.transferID == p.transferID &&
-				reply.seq == wantSeq && len(reply.body) == wantBodySize {
-				return nil
+			if reply.transferID == p.transferID && acceptReply(reply) {
+				return reply, nil
 			}
 		}
 	}
-	return fmt.Errorf("no matching reply after %d attempts: %w", sendAttempts, os.ErrDeadlineExceeded)
+	return packet{}, fmt.Errorf("no matching reply after %d attempts: %w", attempts, os.ErrDeadlineExceeded)
 }
 
 func (s *sender) prepareStart() (packet, error) {
