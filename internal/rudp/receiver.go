@@ -8,11 +8,15 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
+	"time"
 )
 
 // START carries the 8-byte file size followed by its SHA-256 digest.
 const startBodySize = 8 + sha256.Size
+
+const finishLinger = 2 * time.Second
 
 type receiver struct {
 	active      bool
@@ -22,6 +26,66 @@ type receiver struct {
 	next        uint32 // First missing chunk.
 	file        *os.File
 	finishReply packet // Cached DONE or REJECTED for retries.
+}
+
+// Receive handles one transfer on a listening UDP socket. The caller owns
+// the socket and the empty file, which must be open for reading and writing.
+func Receive(conn net.PacketConn, file *os.File) error {
+	if file == nil {
+		return errors.New("receive file: output file is not open")
+	}
+
+	r := receiver{file: file}
+	var peer net.Addr
+	finished := false
+	// The extra byte lets us detect an oversized datagram even if it is truncated.
+	buf := make([]byte, datagramSize+1)
+	for {
+		n, from, err := conn.ReadFrom(buf)
+		if err != nil {
+			if finished && errors.Is(err, os.ErrDeadlineExceeded) {
+				if r.finishReply.kind == rejected {
+					return errors.New("received file SHA-256 mismatch")
+				}
+				return nil
+			}
+			return fmt.Errorf("read UDP datagram: %w", err)
+		}
+		if peer != nil && from.String() != peer.String() {
+			continue
+		}
+
+		p, err := unmarshalPacket(buf[:n])
+		if err != nil {
+			continue
+		}
+		reply, shouldReply, err := r.handlePacket(p)
+		if err != nil {
+			return err
+		}
+		if !shouldReply {
+			continue
+		}
+		if peer == nil {
+			peer = from
+		}
+
+		wire, err := marshalPacket(reply)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.WriteTo(wire, peer); err != nil {
+			return fmt.Errorf("send UDP reply: %w", err)
+		}
+		if !finished && (reply.kind == done || reply.kind == rejected) {
+			// Keep answering FINISH briefly in case the final reply was lost.
+			if err := conn.SetReadDeadline(time.Now().Add(finishLinger)); err != nil {
+				return fmt.Errorf("set final reply deadline: %w", err)
+			}
+			defer conn.SetReadDeadline(time.Time{})
+			finished = true
+		}
+	}
 }
 
 func (r *receiver) handlePacket(p packet) (packet, bool, error) {
