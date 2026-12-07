@@ -17,7 +17,9 @@ const (
 	replyTimeout       = 300 * time.Millisecond
 	finishAttempts     = 30
 	finishReplyTimeout = time.Second
-	sendWindowSize     = 64
+	initialWindowSize  = 4
+	minWindowSize      = 2
+	maxWindowSize      = sackBits
 )
 
 type sender struct {
@@ -34,6 +36,34 @@ type pendingChunk struct {
 	wire     []byte    // Encoded packet reused for every retry.
 	attempts int       // Sends so far, including the first one.
 	deadline time.Time // ACK deadline for the most recent send.
+}
+
+type congestionWindow struct {
+	size        uint32
+	confirmed   uint32 // New confirmations counted toward the next increase.
+	recoveryEnd uint32 // First unsent index when the most recent loss was detected.
+}
+
+func (w *congestionWindow) onAck(base, newlyConfirmed uint32) {
+	if base < w.recoveryEnd || w.size == maxWindowSize {
+		return
+	}
+	w.confirmed += newlyConfirmed
+	// Grow by one after confirming a window's worth of new data.
+	for w.confirmed >= w.size && w.size < maxWindowSize {
+		w.confirmed -= w.size
+		w.size++
+	}
+}
+
+func (w *congestionWindow) onTimeout(base, next uint32) {
+	// Treat timeouts among the same outstanding chunks as one loss episode.
+	if base < w.recoveryEnd {
+		return
+	}
+	w.size = max(minWindowSize, w.size/2)
+	w.confirmed = 0
+	w.recoveryEnd = next
 }
 
 // Send transfers one file and waits for DONE. The caller owns the socket and file.
@@ -64,12 +94,12 @@ func (s *sender) startTransfer() error {
 }
 
 // sendChunks sends file data and returns once all chunks are acknowledged.
-// The window spans sendWindowSize indexes from the first unacknowledged
-// chunk. ACK and SACK remove confirmed entries from pending, and the window
-// slides past contiguous confirmed chunks.
+// The window starts at the first unacknowledged chunk and grows with new
+// confirmations. ACK and SACK remove confirmed entries from pending, and
+// the window slides past contiguous confirmed chunks.
 //
-// The earliest pending deadline determines which chunk to resend. The
-// transfer fails if that chunk runs out of attempts.
+// A timeout shrinks the congestion window once per loss episode. The sender
+// retries the earliest expired chunk within the current window.
 func (s *sender) sendChunks() error {
 	if s.file == nil {
 		return errors.New("send DATA: input file is not open")
@@ -82,13 +112,14 @@ func (s *sender) sendChunks() error {
 
 	fileBuf := make([]byte, chunkSize)
 	replyBuf := make([]byte, datagramSize+1)
-	pending := make(map[uint32]*pendingChunk, sendWindowSize)
+	pending := make(map[uint32]*pendingChunk, initialWindowSize)
+	window := congestionWindow{size: initialWindowSize}
 	var base, next uint32 // Oldest unacknowledged chunk and next unsent chunk.
 	defer s.conn.SetReadDeadline(time.Time{})
 
 	for base < totalChunks {
 		// Fill the open slots before waiting for another ACK.
-		for next < totalChunks && next-base < sendWindowSize {
+		for next < totalChunks && next-base < window.size {
 			offset := uint64(next) * chunkSize
 			body := fileBuf[:min(chunkSize, s.fileSize-offset)]
 			if _, err := s.file.ReadAt(body, int64(offset)); err != nil {
@@ -106,10 +137,10 @@ func (s *sender) sendChunks() error {
 			next++
 		}
 
-		// Use a single socket deadline for the next chunk due for a retry.
+		// Chunks beyond a shrunken window wait until it slides forward.
 		earliest := pending[base]
 		for _, chunk := range pending {
-			if chunk.deadline.Before(earliest.deadline) {
+			if chunk.seq-base < window.size && chunk.deadline.Before(earliest.deadline) {
 				earliest = chunk
 			}
 		}
@@ -118,8 +149,11 @@ func (s *sender) sendChunks() error {
 		}
 		reply, err := s.readReply(replyBuf)
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			if err := s.sendData(earliest); err != nil {
-				return err
+			window.onTimeout(base, next)
+			if earliest.seq-base < window.size {
+				if err := s.sendData(earliest); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -131,11 +165,15 @@ func (s *sender) sendChunks() error {
 			len(reply.body) != bitmapSize || reply.body[0]&1 != 0 {
 			continue
 		}
+		var newlyConfirmed uint32
 		for seq := range pending {
 			if ackConfirms(reply, seq) {
 				delete(pending, seq)
+				newlyConfirmed++
 			}
 		}
+		// Acknowledgments during recovery complete old work without growing the window.
+		window.onAck(base, newlyConfirmed)
 		for base < next && pending[base] == nil {
 			base++
 		}
