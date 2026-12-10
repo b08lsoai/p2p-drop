@@ -12,6 +12,12 @@ import (
 
 type room struct {
 	receiverAddr netip.AddrPort
+	senderAddr   netip.AddrPort
+}
+
+type response struct {
+	to      netip.AddrPort
+	message message
 }
 
 type server struct {
@@ -95,5 +101,24 @@ func (s *server) handleCreate(from netip.AddrPort) (message, error) {
 		s.rooms[code] = room{receiverAddr: from}
 		s.codesByReceiver[from] = code
 		return message{Type: created, RoomCode: code}, nil
+	}
+}
+
+// handleJoin returns each participant's PEER message and its destination.
+func (s *server) handleJoin(code string, from netip.AddrPort) []response {
+	r, exists := s.rooms[code]
+	if !exists || !from.IsValid() || from.Port() == 0 || from == r.receiverAddr {
+		return nil
+	}
+	// A repeated JOIN from the same sender can request both replies again.
+	if r.senderAddr.IsValid() && r.senderAddr != from {
+		return nil
+	}
+
+	r.senderAddr = from
+	s.rooms[code] = r
+	return []response{
+		{to: r.receiverAddr, message: message{Type: peer, RoomCode: code, PeerAddr: r.senderAddr.String()}},
+		{to: r.senderAddr, message: message{Type: peer, RoomCode: code, PeerAddr: r.receiverAddr.String()}},
 	}
 }
