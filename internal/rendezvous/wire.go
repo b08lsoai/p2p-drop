@@ -1,5 +1,7 @@
 package rendezvous
 
+const maxMessageSize = 1200
+
 type messageType string
 
 const (
