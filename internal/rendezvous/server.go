@@ -43,8 +43,7 @@ func Serve(conn net.PacketConn) error {
 		}
 
 		var request message
-		if err := json.Unmarshal(buf[:n], &request); err != nil ||
-			request.Type != create || request.RoomCode != "" || request.PeerAddr != "" {
+		if err := json.Unmarshal(buf[:n], &request); err != nil || request.PeerAddr != "" {
 			continue
 		}
 		addr, ok := from.(*net.UDPAddr)
@@ -55,20 +54,35 @@ func Serve(conn net.PacketConn) error {
 		if !source.IsValid() || source.Port() == 0 {
 			continue
 		}
+		source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
 
-		reply, err := s.handleCreate(source)
-		if err != nil {
-			return err
-		}
-		wire, err := json.Marshal(reply)
-		if err != nil {
-			return fmt.Errorf("encode CREATED: %w", err)
-		}
-		if _, err := conn.WriteTo(wire, from); err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return nil
+		var replies []response
+		switch request.Type {
+		case create:
+			if request.RoomCode != "" {
+				continue
 			}
-			return fmt.Errorf("send CREATED: %w", err)
+			reply, err := s.handleCreate(source)
+			if err != nil {
+				return err
+			}
+			replies = []response{{to: source, message: reply}}
+		case join:
+			if request.RoomCode != "" {
+				replies = s.handleJoin(request.RoomCode, source)
+			}
+		}
+		for _, reply := range replies {
+			wire, err := json.Marshal(reply.message)
+			if err != nil {
+				return fmt.Errorf("encode %s: %w", reply.message.Type, err)
+			}
+			if _, err := conn.WriteTo(wire, net.UDPAddrFromAddrPort(reply.to)); err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return nil
+				}
+				return fmt.Errorf("send %s: %w", reply.message.Type, err)
+			}
 		}
 	}
 }
