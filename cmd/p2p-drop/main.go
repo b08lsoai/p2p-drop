@@ -7,13 +7,15 @@ import (
 	"net"
 	"os"
 
+	"p2p-drop/internal/rendezvous"
 	"p2p-drop/internal/rudp"
 )
 
 const (
-	usage               = "usage: p2p-drop <send|receive> [options]"
+	usage               = "usage: p2p-drop <send|receive|serve> [options]"
 	defaultSendAddr     = "127.0.0.1:8001"
 	defaultReceiverAddr = "127.0.0.1:8002"
+	defaultServerAddr   = "127.0.0.1:9000"
 )
 
 func main() {
@@ -32,12 +34,34 @@ func run(args []string) error {
 		return runSend(args[1:])
 	case "receive":
 		return runReceive(args[1:])
+	case "serve":
+		return runServe(args[1:])
 	case "-h", "--help":
 		fmt.Println(usage)
 		return nil
 	default:
 		return fmt.Errorf("unknown command %q\n%s", args[0], usage)
 	}
+}
+
+func runServe(args []string) error {
+	flags := flag.NewFlagSet("p2p-drop serve", flag.ContinueOnError)
+	listenAddr := flags.String("listen", defaultServerAddr, "UDP address for room signaling")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("serve: unexpected argument %q", flags.Arg(0))
+	}
+
+	conn, err := net.ListenPacket("udp", *listenAddr)
+	if err != nil {
+		return fmt.Errorf("open signaling socket: %w", err)
+	}
+	defer conn.Close()
+
+	fmt.Printf("Rendezvous listening on %s\n", conn.LocalAddr())
+	return rendezvous.Serve(conn)
 }
 
 func runSend(args []string) error {
