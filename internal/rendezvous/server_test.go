@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,39 @@ func TestHandleCreateRejectsMissingPort(t *testing.T) {
 	}
 }
 
+func TestHandleJoin(t *testing.T) {
+	var s server
+	receiver := netip.MustParseAddrPort("127.0.0.1:8002")
+	sender := netip.MustParseAddrPort("127.0.0.1:8001")
+	other := netip.MustParseAddrPort("127.0.0.1:8003")
+	created, err := s.handleCreate(receiver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := created.RoomCode
+
+	if got := s.handleJoin("", sender); len(got) != 0 {
+		t.Fatalf("unexpected replies for an unknown room: %+v", got)
+	}
+	if got := s.handleJoin(code, receiver); len(got) != 0 {
+		t.Fatalf("unexpected replies when the receiver joins their own room: %+v", got)
+	}
+
+	want := []response{
+		{to: receiver, message: message{Type: peer, RoomCode: code, PeerAddr: sender.String()}},
+		{to: sender, message: message{Type: peer, RoomCode: code, PeerAddr: receiver.String()}},
+	}
+	if got := s.handleJoin(code, sender); !slices.Equal(got, want) {
+		t.Fatalf("JOIN replies = %+v, want %+v", got, want)
+	}
+	if got := s.handleJoin(code, sender); !slices.Equal(got, want) {
+		t.Fatalf("repeat JOIN replies = %+v, want %+v", got, want)
+	}
+	if got := s.handleJoin(code, other); len(got) != 0 || s.rooms[code].senderAddr != sender {
+		t.Fatalf("third client changed the room: replies = %+v, room = %+v", got, s.rooms[code])
+	}
+}
+
 func TestServeCreate(t *testing.T) {
 	addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:8002"))
 	const request = `{"type":"CREATE"}`
@@ -61,12 +95,63 @@ func TestServeCreate(t *testing.T) {
 		if err := json.Unmarshal([]byte(datagram.body), &reply); err != nil {
 			t.Fatal(err)
 		}
-		if datagram.addr != addr || reply.Type != created || len(reply.RoomCode) != 8 {
+		if datagram.addr.String() != addr.String() || reply.Type != created || len(reply.RoomCode) != 8 {
 			t.Fatalf("unexpected reply %+v to %v", reply, datagram.addr)
 		}
 	}
 	if conn.outgoing[0].body != conn.outgoing[1].body {
 		t.Fatal("duplicate CREATE changed the reply")
+	}
+}
+
+func TestServeJoin(t *testing.T) {
+	receiver := netip.MustParseAddrPort("127.0.0.1:8002")
+	sender := netip.MustParseAddrPort("127.0.0.1:8001")
+	other := netip.MustParseAddrPort("127.0.0.1:8003")
+	mappedReceiver := netip.MustParseAddrPort("[::ffff:127.0.0.1]:8002")
+	conn := &testPacketConn{incoming: []testDatagram{
+		{net.UDPAddrFromAddrPort(mappedReceiver), `{"type":"CREATE"}`},
+	}}
+	var code string
+	conn.onReply = func(datagram testDatagram) {
+		var reply message
+		if err := json.Unmarshal([]byte(datagram.body), &reply); err != nil {
+			t.Fatal(err)
+		}
+		if reply.Type != created {
+			return
+		}
+		code = reply.RoomCode
+		joinWire, err := json.Marshal(message{Type: join, RoomCode: code})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.incoming = append(conn.incoming,
+			testDatagram{net.UDPAddrFromAddrPort(sender), string(joinWire)},
+			testDatagram{net.UDPAddrFromAddrPort(other), string(joinWire)},
+			testDatagram{net.UDPAddrFromAddrPort(sender), string(joinWire)},
+		)
+	}
+
+	if err := Serve(conn); err != nil {
+		t.Fatal(err)
+	}
+	if len(conn.outgoing) != 5 {
+		t.Fatalf("got %d replies, want CREATED and four PEER replies", len(conn.outgoing))
+	}
+	want := []response{
+		{to: receiver, message: message{Type: peer, RoomCode: code, PeerAddr: sender.String()}},
+		{to: sender, message: message{Type: peer, RoomCode: code, PeerAddr: receiver.String()}},
+	}
+	for i, datagram := range conn.outgoing[1:] {
+		var reply message
+		expected := want[i%len(want)]
+		if err := json.Unmarshal([]byte(datagram.body), &reply); err != nil {
+			t.Fatal(err)
+		}
+		if datagram.addr.String() != expected.to.String() || reply != expected.message {
+			t.Fatalf("reply = %+v to %v, want %+v", reply, datagram.addr, expected)
+		}
 	}
 }
 
@@ -79,6 +164,7 @@ type testPacketConn struct {
 	net.PacketConn
 	incoming []testDatagram
 	outgoing []testDatagram
+	onReply  func(testDatagram)
 }
 
 func (c *testPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
@@ -91,6 +177,10 @@ func (c *testPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 }
 
 func (c *testPacketConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
-	c.outgoing = append(c.outgoing, testDatagram{addr, string(buf)})
+	datagram := testDatagram{addr, string(buf)}
+	c.outgoing = append(c.outgoing, datagram)
+	if c.onReply != nil {
+		c.onReply(datagram)
+	}
 	return len(buf), nil
 }
