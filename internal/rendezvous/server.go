@@ -67,6 +67,9 @@ func Serve(conn net.PacketConn) error {
 				return err
 			}
 			replies = []response{{to: source, message: reply}}
+			if r := s.rooms[reply.RoomCode]; r.senderAddr.IsValid() {
+				replies = append(replies, peerResponse(r.receiverAddr, r.senderAddr, reply.RoomCode))
+			}
 		case join:
 			if request.RoomCode != "" {
 				replies = s.handleJoin(request.RoomCode, source)
@@ -132,7 +135,11 @@ func (s *server) handleJoin(code string, from netip.AddrPort) []response {
 	r.senderAddr = from
 	s.rooms[code] = r
 	return []response{
-		{to: r.receiverAddr, message: message{Type: peer, RoomCode: code, PeerAddr: r.senderAddr.String()}},
-		{to: r.senderAddr, message: message{Type: peer, RoomCode: code, PeerAddr: r.receiverAddr.String()}},
+		peerResponse(r.receiverAddr, r.senderAddr, code),
+		peerResponse(r.senderAddr, r.receiverAddr, code),
 	}
+}
+
+func peerResponse(to, other netip.AddrPort, code string) response {
+	return response{to: to, message: message{Type: peer, RoomCode: code, PeerAddr: other.String()}}
 }
