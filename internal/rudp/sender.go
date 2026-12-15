@@ -13,13 +13,15 @@ import (
 )
 
 const (
-	sendAttempts       = 5
-	replyTimeout       = 300 * time.Millisecond
-	finishAttempts     = 30
-	finishReplyTimeout = time.Second
-	initialWindowSize  = 4
-	minWindowSize      = 2
-	maxWindowSize      = sackBits
+	replyTimeout      = 300 * time.Millisecond
+	startAttempts     = 10
+	finishAttempts    = 100 // Allows 30 seconds for file verification.
+	initialWindowSize = 4
+	minWindowSize     = 2
+	maxWindowSize     = sackBits
+
+	// idleTimeout ends a transfer when the peer stays silent this long.
+	idleTimeout = 15 * time.Second
 )
 
 type sender struct {
@@ -34,7 +36,6 @@ type sender struct {
 type pendingChunk struct {
 	seq      uint32    // Chunk index in the file.
 	wire     []byte    // Encoded packet reused for every retry.
-	attempts int       // Sends so far, including the first one.
 	deadline time.Time // ACK deadline for the most recent send.
 }
 
@@ -78,13 +79,13 @@ func Send(conn net.PacketConn, peer net.Addr, file *os.File) error {
 	return s.finishTransfer()
 }
 
-// startTransfer sends START up to five times, waiting up to 300 ms for READY each time.
+// startTransfer sends START up to ten times, waiting up to 300 ms for READY each time.
 func (s *sender) startTransfer() error {
 	p, err := s.prepareStart()
 	if err != nil {
 		return err
 	}
-	_, err = s.sendAndWait(p, sendAttempts, replyTimeout, func(reply packet) bool {
+	_, err = s.sendAndWait(p, startAttempts, replyTimeout, func(reply packet) bool {
 		return reply.kind == ready && reply.seq == 0 && len(reply.body) == 0
 	})
 	if err != nil {
@@ -99,7 +100,8 @@ func (s *sender) startTransfer() error {
 // the window slides past contiguous confirmed chunks.
 //
 // A timeout shrinks the congestion window once per loss episode. The sender
-// retries the earliest expired chunk within the current window.
+// retries the earliest expired chunk within the current window. Retries have
+// no per-chunk limit: the transfer fails only after idleTimeout without an ACK.
 func (s *sender) sendChunks() error {
 	if s.file == nil {
 		return errors.New("send DATA: input file is not open")
@@ -115,6 +117,7 @@ func (s *sender) sendChunks() error {
 	pending := make(map[uint32]*pendingChunk, initialWindowSize)
 	window := congestionWindow{size: initialWindowSize}
 	var base, next uint32 // Oldest unacknowledged chunk and next unsent chunk.
+	lastAck := time.Now()
 	defer s.conn.SetReadDeadline(time.Time{})
 
 	for base < totalChunks {
@@ -149,6 +152,9 @@ func (s *sender) sendChunks() error {
 		}
 		reply, err := s.readReply(replyBuf)
 		if errors.Is(err, os.ErrDeadlineExceeded) {
+			if time.Since(lastAck) >= idleTimeout {
+				return fmt.Errorf("send chunk %d: no ACK for %v: %w", base, idleTimeout, os.ErrDeadlineExceeded)
+			}
 			window.onTimeout(base, next)
 			if earliest.seq-base < window.size {
 				if err := s.sendData(earliest); err != nil {
@@ -165,6 +171,8 @@ func (s *sender) sendChunks() error {
 			len(reply.body) != bitmapSize || reply.body[0]&1 != 0 {
 			continue
 		}
+		// Even a duplicate ACK proves that the receiver is still there.
+		lastAck = time.Now()
 		var newlyConfirmed uint32
 		for seq := range pending {
 			if ackConfirms(reply, seq) {
@@ -182,13 +190,9 @@ func (s *sender) sendChunks() error {
 }
 
 func (s *sender) sendData(chunk *pendingChunk) error {
-	if chunk.attempts >= sendAttempts {
-		return fmt.Errorf("send chunk %d: no ACK after %d attempts: %w", chunk.seq, chunk.attempts, os.ErrDeadlineExceeded)
-	}
 	if _, err := s.conn.WriteTo(chunk.wire, s.peer); err != nil {
 		return fmt.Errorf("send chunk %d: %w", chunk.seq, err)
 	}
-	chunk.attempts++
 	chunk.deadline = time.Now().Add(replyTimeout)
 	return nil
 }
@@ -203,8 +207,9 @@ func ackConfirms(reply packet, seq uint32) bool {
 
 func (s *sender) finishTransfer() error {
 	p := packet{kind: finish, transferID: s.transferID}
-	// File verification takes longer than acknowledging a chunk.
-	reply, err := s.sendAndWait(p, finishAttempts, finishReplyTimeout, func(reply packet) bool {
+	// File verification takes longer than acknowledging a chunk, so allow more
+	// attempts. Frequent retries recover a lost DONE while the receiver lingers.
+	reply, err := s.sendAndWait(p, finishAttempts, replyTimeout, func(reply packet) bool {
 		return reply.seq == 0 && ((reply.kind == done && len(reply.body) == 0) ||
 			(reply.kind == rejected && len(reply.body) == 1))
 	})

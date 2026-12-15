@@ -27,6 +27,8 @@ type receiver struct {
 
 // Receive handles one transfer on a listening UDP socket. The caller owns
 // the socket and the empty file, which must be open for reading and writing.
+// It waits for START indefinitely, then fails if the sender goes silent for
+// idleTimeout before the final check.
 func Receive(conn net.PacketConn, file *os.File) error {
 	if file == nil {
 		return errors.New("receive file: output file is not open")
@@ -45,6 +47,9 @@ func Receive(conn net.PacketConn, file *os.File) error {
 					return errors.New("received file SHA-256 mismatch")
 				}
 				return nil
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return fmt.Errorf("receive file: no data from sender for %v: %w", idleTimeout, err)
 			}
 			return fmt.Errorf("read UDP datagram: %w", err)
 		}
@@ -65,6 +70,7 @@ func Receive(conn net.PacketConn, file *os.File) error {
 		}
 		if peer == nil {
 			peer = from
+			defer conn.SetReadDeadline(time.Time{})
 		}
 
 		wire, err := marshalPacket(reply)
@@ -74,13 +80,19 @@ func Receive(conn net.PacketConn, file *os.File) error {
 		if _, err := conn.WriteTo(wire, peer); err != nil {
 			return fmt.Errorf("send UDP reply: %w", err)
 		}
-		if !finished && (reply.kind == done || reply.kind == rejected) {
+		if finished {
+			continue
+		}
+		if reply.kind == done || reply.kind == rejected {
 			// Keep answering FINISH briefly in case the final reply was lost.
 			if err := conn.SetReadDeadline(time.Now().Add(finishLinger)); err != nil {
 				return fmt.Errorf("set final reply deadline: %w", err)
 			}
-			defer conn.SetReadDeadline(time.Time{})
 			finished = true
+			continue
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+			return fmt.Errorf("set idle deadline: %w", err)
 		}
 	}
 }
