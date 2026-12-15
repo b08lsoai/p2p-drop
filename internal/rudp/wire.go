@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
@@ -11,10 +12,18 @@ import (
 
 const (
 	datagramSize = 1200
-	headerSize   = 25
+	headerSize   = 28
 	chunkSize    = datagramSize - headerSize
 	sackBits     = 128
 	bitmapSize   = sackBits / 8
+)
+
+// Every packet starts with the magic bytes and the format version. They tell
+// RUDP apart from JSON signaling on the same socket and reject other versions.
+const (
+	magic0  = 'P'
+	magic1  = 'D'
+	version = 1
 )
 
 // START carries the 8-byte file size followed by its SHA-256 digest.
@@ -43,15 +52,16 @@ const (
 const hashMismatchReason byte = 0x01
 
 // One packet per UDP datagram. Multibyte integers are big-endian.
-// Bytes 21–24 carry the IEEE CRC32 of bytes 0–20 and the body.
+// Bytes 0–1 are the magic "PD" and byte 2 is the version.
+// Bytes 24–27 carry the IEEE CRC32 of bytes 0–23 and the body.
 //
 // ACK confirms chunks below seq. Bitmap bit i confirms seq+i (LSB first).
 // Bit 0 stays clear.
 type packet struct {
-	kind       kind     // Byte 0.
-	transferID [16]byte // Bytes 1–16. Random ID shared by all packets in a transfer.
-	seq        uint32   // Bytes 17–20. DATA index, ACK first missing index, zero otherwise.
-	body       []byte   // Byte 25 onward.
+	kind       kind     // Byte 3.
+	transferID [16]byte // Bytes 4–19. Random ID shared by all packets in a transfer.
+	seq        uint32   // Bytes 20–23. DATA index, ACK first missing index, zero otherwise.
+	body       []byte   // Byte 28 onward.
 }
 
 func marshalPacket(p packet) ([]byte, error) {
@@ -60,12 +70,13 @@ func marshalPacket(p packet) ([]byte, error) {
 	}
 
 	buf := make([]byte, headerSize+len(p.body))
-	buf[0] = byte(p.kind)
-	copy(buf[1:17], p.transferID[:])
-	binary.BigEndian.PutUint32(buf[17:21], p.seq)
+	buf[0], buf[1], buf[2] = magic0, magic1, version
+	buf[3] = byte(p.kind)
+	copy(buf[4:20], p.transferID[:])
+	binary.BigEndian.PutUint32(buf[20:24], p.seq)
 	copy(buf[headerSize:], p.body)
 
-	binary.BigEndian.PutUint32(buf[21:25], packetChecksum(buf))
+	binary.BigEndian.PutUint32(buf[24:28], packetChecksum(buf))
 	return buf, nil
 }
 
@@ -74,22 +85,29 @@ func unmarshalPacket(buf []byte) (packet, error) {
 		return packet{}, fmt.Errorf("packet length is %d bytes, want %d–%d", len(buf), headerSize, datagramSize)
 	}
 
-	expected := binary.BigEndian.Uint32(buf[21:25])
+	if buf[0] != magic0 || buf[1] != magic1 {
+		return packet{}, errors.New("datagram is not an RUDP packet")
+	}
+	if buf[2] != version {
+		return packet{}, fmt.Errorf("RUDP version is %d, want %d", buf[2], version)
+	}
+
+	expected := binary.BigEndian.Uint32(buf[24:28])
 	actual := packetChecksum(buf)
 	if actual != expected {
 		return packet{}, fmt.Errorf("packet CRC32 mismatch: header has %08x, calculated %08x", expected, actual)
 	}
 
 	p := packet{
-		kind: kind(buf[0]),
-		seq:  binary.BigEndian.Uint32(buf[17:21]),
+		kind: kind(buf[3]),
+		seq:  binary.BigEndian.Uint32(buf[20:24]),
 		body: bytes.Clone(buf[headerSize:]),
 	}
-	copy(p.transferID[:], buf[1:17])
+	copy(p.transferID[:], buf[4:20])
 	return p, nil
 }
 
 func packetChecksum(buf []byte) uint32 {
-	checksum := crc32.ChecksumIEEE(buf[:21])
+	checksum := crc32.ChecksumIEEE(buf[:24])
 	return crc32.Update(checksum, crc32.IEEETable, buf[headerSize:])
 }

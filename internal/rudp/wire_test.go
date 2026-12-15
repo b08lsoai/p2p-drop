@@ -1,11 +1,13 @@
 package rudp
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 )
 
-const exampleDatagram = "03000102030405060708090a0b0c0d0e0f00000002c21a5b70414243"
+const exampleDatagram = "50440103000102030405060708090a0b0c0d0e0f00000002ccb3a250414243"
 
 func TestMarshalPacket(t *testing.T) {
 	transferID := [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
@@ -44,10 +46,18 @@ func TestUnmarshalPacket(t *testing.T) {
 }
 
 func TestUnmarshalPacketRejectsInvalidDatagram(t *testing.T) {
-	corrupted, err := hex.DecodeString(exampleDatagram)
+	valid, err := hex.DecodeString(exampleDatagram)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Recompute the CRC after header changes so that only the named check can fail.
+	withByte := func(index int, value byte) []byte {
+		buf := bytes.Clone(valid)
+		buf[index] = value
+		binary.BigEndian.PutUint32(buf[24:28], packetChecksum(buf))
+		return buf
+	}
+	corrupted := bytes.Clone(valid)
 	corrupted[headerSize] ^= 1
 
 	tests := []struct {
@@ -57,6 +67,8 @@ func TestUnmarshalPacketRejectsInvalidDatagram(t *testing.T) {
 		{"short header", make([]byte, headerSize-1)},
 		{"oversized datagram", make([]byte, datagramSize+1)},
 		{"corrupted body", corrupted},
+		{"wrong magic", withByte(0, '{')},
+		{"other version", withByte(2, version+1)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

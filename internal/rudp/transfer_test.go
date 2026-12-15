@@ -25,6 +25,7 @@ func TestTransferOverFaultyNetwork(t *testing.T) {
 		{"clean", 1 << 20, link{delay: 10 * ms}},
 		{"loss 1%", 1 << 20, link{loss: 0.01, delay: 10 * ms}},
 		{"loss 5%", 1 << 20, link{loss: 0.05, delay: 10 * ms}},
+		{"loss 10%", 1 << 20, link{loss: 0.10, delay: 10 * ms}},
 		{"loss 20%", 256 << 10, link{loss: 0.20, delay: 10 * ms}},
 		{"duplicates", 256 << 10, link{duplicate: 0.3, delay: 10 * ms}},
 		{"reordering", 256 << 10, link{delay: 10 * ms, jitter: 40 * ms}},
