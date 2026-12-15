@@ -11,15 +11,16 @@ import (
 )
 
 const (
-	datagramSize = 1200
+	// Encryption adds 27 bytes, which keeps UDP payloads within 1200 bytes.
+	datagramSize = 1200 - 27
 	headerSize   = 28
 	chunkSize    = datagramSize - headerSize
 	sackBits     = 128
 	bitmapSize   = sackBits / 8
 )
 
-// Every packet starts with the magic bytes and the format version. They tell
-// RUDP apart from JSON signaling on the same socket and reject other versions.
+// Every packet starts with the magic bytes and the format version. They
+// tell RUDP apart from other protocols and reject other versions.
 const (
 	magic0  = 'P'
 	magic1  = 'D'
@@ -80,18 +81,12 @@ func marshalPacket(p packet) ([]byte, error) {
 	return buf, nil
 }
 
-// IsPacket reports whether a datagram looks like RUDP of any version. It lets
-// other protocols share the socket and does not validate the packet.
-func IsPacket(buf []byte) bool {
-	return len(buf) >= 2 && buf[0] == magic0 && buf[1] == magic1
-}
-
 func unmarshalPacket(buf []byte) (packet, error) {
 	if len(buf) < headerSize || len(buf) > datagramSize {
 		return packet{}, fmt.Errorf("packet length is %d bytes, want %d–%d", len(buf), headerSize, datagramSize)
 	}
 
-	if !IsPacket(buf) {
+	if buf[0] != magic0 || buf[1] != magic1 {
 		return packet{}, errors.New("datagram is not an RUDP packet")
 	}
 	if buf[2] != version {

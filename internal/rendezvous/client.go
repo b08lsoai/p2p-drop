@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strings"
 	"time"
 )
 
@@ -35,7 +34,7 @@ type Room struct {
 func CreateRoom(conn net.PacketConn, serverAddr netip.AddrPort) (Room, error) {
 	room := Room{session: rand.Text()}
 	reply, err := requestRoom(conn, serverAddr, message{Type: create, Session: room.session, LocalAddrs: localAddrs(conn)}, created, signalingAttempts, func(reply message) (bool, error) {
-		return reply.Type == created && reply.RoomCode != "", nil
+		return reply.Type == created && validRoomCode(reply.RoomCode), nil
 	})
 	room.Code = reply.RoomCode
 	return room, err
@@ -44,14 +43,7 @@ func CreateRoom(conn net.PacketConn, serverAddr netip.AddrPort) (Room, error) {
 // JoinRoom sends JOIN and returns the addresses where the receiver in that room
 // may be reached: the external one first, then private ones on a shared LAN.
 func JoinRoom(conn net.PacketConn, serverAddr netip.AddrPort, roomCode string) ([]netip.AddrPort, error) {
-	// People type codes in any case, but the server compares them exactly.
-	roomCode = NormalizeCode(roomCode)
 	return requestPeer(conn, serverAddr, message{Type: join, RoomCode: roomCode, LocalAddrs: localAddrs(conn)}, roomCode, signalingAttempts)
-}
-
-// NormalizeCode returns a typed room code in the form the server uses.
-func NormalizeCode(code string) string {
-	return strings.ToUpper(strings.TrimSpace(code))
 }
 
 // WaitPeer polls for the sender's addresses using the socket that created the room.

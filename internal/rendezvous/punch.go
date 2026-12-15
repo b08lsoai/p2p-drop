@@ -1,6 +1,7 @@
 package rendezvous
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -11,27 +12,35 @@ import (
 	"slices"
 	"time"
 
-	"p2p-drop/internal/rudp"
+	"p2p-drop/internal/secure"
 )
 
 const (
 	punchInterval = 150 * time.Millisecond
 	punchTimeout  = 10 * time.Second
-	maxPunchAddrs = 8 // Bounds how many addresses one room code can make us probe.
+	maxPunchAddrs = 8 // Bounds how many addresses one peer can make us probe.
 )
 
-// ErrNoDirectPath means that no probe got through in both directions.
-var ErrNoDirectPath = errors.New("no direct path to the peer")
+var (
+	// ErrNoDirectPath means that no probe got through in both directions.
+	ErrNoDirectPath = errors.New("no direct path to the peer")
+	// ErrWrongSecret means that the peer answers but has another secret.
+	ErrWrongSecret = errors.New("the peer has a different secret: check the code")
+)
 
-// PeerConn shares one UDP socket between signaling and RUDP. ReadFrom returns
-// only RUDP packets from addresses that proved they know the room code, and
-// answers PUNCH itself, because the peer may still be punching when this side
-// has already finished. One goroutine must own reads.
+// PeerConn is an encrypted connection to the peer on the socket that is also
+// used for signaling. WriteTo seals packets. ReadFrom returns only packets that
+// the peer sealed, and answers PUNCH itself, because the peer may still be
+// punching when this side has already finished. One goroutine must own reads.
 type PeerConn struct {
 	net.PacketConn
-	roomCode string
-	session  string // Marks our own signaling packets.
-	verified map[netip.AddrPort]bool
+	invite      Invite
+	role        secure.Role
+	id          string // Random ID of this run.
+	peerID      string // Set by the first authentic message.
+	session     *secure.Session
+	wrongSecret bool // Saw a message for this room with a bad MAC.
+	raw         []byte
 }
 
 // Punch opens a direct path to the peer through NAT. Both clients call it at
@@ -42,19 +51,18 @@ type PeerConn struct {
 // and Punch returns its source. A PUNCH from an unknown address adds that
 // address: a NAT may give the peer a port the server has not seen.
 //
-// Candidates may include a private address that this machine has too, such as
-// a container bridge, so packets that come back to their sender are ignored.
-func Punch(conn net.PacketConn, candidates []netip.AddrPort, roomCode string) (*PeerConn, netip.AddrPort, error) {
-	pc := newPeerConn(conn, roomCode)
+// PUNCH and PUNCH_ACK also exchange the random IDs that session keys depend on.
+// Their MAC proves that the author knows the secret from the invitation.
+func Punch(conn net.PacketConn, candidates []netip.AddrPort, invite Invite, role secure.Role) (*PeerConn, netip.AddrPort, error) {
+	pc := newPeerConn(conn, invite, role)
 	targets := slices.Clone(candidates[:min(len(candidates), maxPunchAddrs)])
-	buf := make([]byte, maxMessageSize+1)
 	defer conn.SetReadDeadline(time.Time{})
 
 	var sendErr error
 	for end := time.Now().Add(punchTimeout); time.Now().Before(end); {
 		for _, target := range targets {
 			// A candidate may be unreachable while others still work.
-			if err := pc.send(punch, target); err != nil {
+			if err := pc.signal(punch, target); err != nil {
 				sendErr = err
 			}
 		}
@@ -62,97 +70,159 @@ func Punch(conn net.PacketConn, candidates []netip.AddrPort, roomCode string) (*
 			return nil, netip.AddrPort{}, fmt.Errorf("set punch deadline: %w", err)
 		}
 		for {
-			n, from, err := conn.ReadFrom(buf)
+			event, _, from, err := pc.next()
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				break
 			}
 			if err != nil {
 				return nil, netip.AddrPort{}, fmt.Errorf("read punch reply: %w", err)
 			}
-			source, ok := addrPort(from)
-			if !ok {
-				continue
-			}
-			// The peer sends RUDP only after its own punching succeeded. Our
-			// PUNCH_ACK was lost, but START will be repeated.
-			if rudp.IsPacket(buf[:n]) && pc.verified[source] {
-				return pc, source, nil
-			}
-			switch pc.handleSignal(buf[:n], source) {
-			case punchAck:
+			source, _ := addrPort(from)
+			switch event {
+			case punchAck, sealedData:
+				// The peer sends data only after its own punching succeeded, so
+				// our PUNCH_ACK was lost. It will repeat this packet.
 				return pc, source, nil
 			case punch:
 				if len(targets) < maxPunchAddrs && !slices.Contains(targets, source) {
 					targets = append(targets, source)
-					if err := pc.send(punch, source); err != nil {
+					if err := pc.signal(punch, source); err != nil {
 						sendErr = err
 					}
 				}
 			}
 		}
 	}
+	if pc.wrongSecret {
+		return nil, netip.AddrPort{}, ErrWrongSecret
+	}
 	return nil, netip.AddrPort{}, errors.Join(ErrNoDirectPath, sendErr)
 }
 
-func newPeerConn(conn net.PacketConn, roomCode string) *PeerConn {
+func newPeerConn(conn net.PacketConn, invite Invite, role secure.Role) *PeerConn {
 	return &PeerConn{
 		PacketConn: conn,
-		roomCode:   roomCode,
-		session:    rand.Text(),
-		verified:   make(map[netip.AddrPort]bool),
+		invite:     invite,
+		role:       role,
+		id:         rand.Text(),
+		raw:        make([]byte, maxMessageSize+1),
 	}
 }
 
-// ReadFrom hides signaling from RUDP.
+// ReadFrom hides signaling and encryption from RUDP.
 func (c *PeerConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 	for {
-		n, from, err := c.PacketConn.ReadFrom(buf)
+		event, packet, from, err := c.next()
 		if err != nil {
-			return n, from, err
+			return 0, from, err
+		}
+		if event == sealedData {
+			return copy(buf, packet), from, nil
+		}
+	}
+}
+
+func (c *PeerConn) WriteTo(packet []byte, to net.Addr) (int, error) {
+	if c.session == nil {
+		return 0, errors.New("peer is not connected")
+	}
+	if _, err := c.PacketConn.WriteTo(c.session.Seal(packet), to); err != nil {
+		return 0, err
+	}
+	return len(packet), nil
+}
+
+// sealedData is the event for an authentic encrypted packet.
+const sealedData messageType = "DATA"
+
+// next returns the next authentic datagram from the peer: PUNCH, which it has
+// already answered, PUNCH_ACK, or a decrypted packet.
+func (c *PeerConn) next() (messageType, []byte, net.Addr, error) {
+	for {
+		n, from, err := c.PacketConn.ReadFrom(c.raw)
+		if err != nil {
+			return "", nil, from, err
 		}
 		source, ok := addrPort(from)
-		if !ok {
+		if !ok || n > maxMessageSize {
 			continue
 		}
-		if rudp.IsPacket(buf[:n]) {
-			if c.verified[source] {
-				return n, from, nil
+		datagram := c.raw[:n]
+		if secure.IsSealed(datagram) {
+			if c.session == nil {
+				continue
+			}
+			if packet, err := c.session.Open(datagram); err == nil {
+				return sealedData, packet, from, nil
 			}
 			continue
 		}
-		c.handleSignal(buf[:n], source)
+
+		var m message
+		if json.Unmarshal(datagram, &m) != nil || !c.accept(m) {
+			continue
+		}
+		if m.Type == punch {
+			// A lost reply is recovered by the peer's next PUNCH.
+			_ = c.signal(punchAck, source)
+		}
+		return m.Type, nil, from, nil
 	}
 }
 
-// handleSignal answers PUNCH and returns the type of a valid peer message.
-func (c *PeerConn) handleSignal(buf []byte, source netip.AddrPort) messageType {
-	var m message
-	if len(buf) > maxMessageSize || json.Unmarshal(buf, &m) != nil || m.RoomCode != c.roomCode || m.Session == c.session {
-		return ""
+// accept checks a signaling message and starts the session with its author.
+func (c *PeerConn) accept(m message) bool {
+	if (m.Type != punch && m.Type != punchAck) || m.RoomCode != c.invite.RoomCode {
+		return false
 	}
-	if m.Type != punch && m.Type != punchAck {
-		return ""
+	// Candidates may include a private address that this machine has too, such
+	// as a container bridge. Then our own packets come back to us.
+	if m.Session == c.id {
+		return false
 	}
-	if !c.verified[source] && len(c.verified) >= maxPunchAddrs {
-		return ""
+	want, err := c.mac(m, c.role.Peer())
+	if err != nil {
+		return false
 	}
-	c.verified[source] = true
-	if m.Type == punch {
-		// A lost reply is recovered by the peer's next PUNCH.
-		_ = c.send(punchAck, source)
+	if !hmac.Equal(m.MAC, want) {
+		c.wrongSecret = true
+		return false
 	}
-	return m.Type
+	// PUNCH_ACK must answer this run, not a recorded one.
+	if m.Type == punchAck && m.ReplyTo != c.id {
+		return false
+	}
+	if c.session == nil {
+		session, err := secure.NewSession(c.invite.Secret, c.role, c.id, m.Session)
+		if err != nil {
+			return false
+		}
+		c.session, c.peerID = session, m.Session
+	}
+	return m.Session == c.peerID
 }
 
-func (c *PeerConn) send(t messageType, to netip.AddrPort) error {
-	wire, err := json.Marshal(message{Type: t, RoomCode: c.roomCode, Session: c.session})
+func (c *PeerConn) signal(t messageType, to netip.AddrPort) error {
+	m := message{Type: t, RoomCode: c.invite.RoomCode, Session: c.id}
+	if t == punchAck {
+		m.ReplyTo = c.peerID
+	}
+	var err error
+	if m.MAC, err = c.mac(m, c.role); err != nil {
+		return err
+	}
+	wire, err := json.Marshal(m)
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", t, err)
 	}
-	if _, err := c.WriteTo(wire, net.UDPAddrFromAddrPort(to)); err != nil {
+	if _, err := c.PacketConn.WriteTo(wire, net.UDPAddrFromAddrPort(to)); err != nil {
 		return fmt.Errorf("send %s to %v: %w", t, to, err)
 	}
 	return nil
+}
+
+func (c *PeerConn) mac(m message, from secure.Role) ([]byte, error) {
+	return secure.MAC(c.invite.Secret, string(m.Type), string(from), m.RoomCode, m.Session, m.ReplyTo)
 }
 
 func addrPort(addr net.Addr) (netip.AddrPort, bool) {

@@ -100,7 +100,7 @@ sleep 0.3
 ip netns exec receiver ./p2p-drop receive -server 203.0.113.1:9000 -out out.bin >receiver.log 2>&1 &
 receiver=$!
 for _ in {1..50}; do
-	code=$(sed -n 's/^Room code: //p' receiver.log)
+	code=$(sed -n 's/^Code: //p' receiver.log)
 	[[ -n $code ]] && break
 	sleep 0.1
 done

@@ -60,7 +60,7 @@ func TestJoinRoomRetriesAndChecksPeerReply(t *testing.T) {
 		{from, `{"type":"PEER","room_code":"ROOMCODE","peer_addr":"[::1]:8002","local_addrs":["192.168.1.2:8002","8.8.8.8:53"]}`},
 	}}
 
-	addr, err := JoinRoom(conn, serverAddr, " roomcode ")
+	addr, err := JoinRoom(conn, serverAddr, "ROOMCODE")
 	want := []netip.AddrPort{netip.MustParseAddrPort("[::1]:8002"), netip.MustParseAddrPort("192.168.1.2:8002")}
 	if err != nil || !slices.Equal(addr, want) {
 		t.Fatalf("JoinRoom returned address %v, want %v, error %v", addr, want, err)

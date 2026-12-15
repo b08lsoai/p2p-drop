@@ -7,11 +7,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"p2p-drop/internal/rudp"
+	"p2p-drop/internal/secure"
 )
 
 type punchResult struct {
@@ -20,10 +23,12 @@ type punchResult struct {
 	err  error
 }
 
-func startPunch(conn net.PacketConn, peer netip.AddrPort, code string) <-chan punchResult {
+var testInvite = Invite{RoomCode: "ROOMCODE", Secret: secure.Secret{1, 2, 3}}
+
+func startPunch(conn net.PacketConn, peer netip.AddrPort, role secure.Role) <-chan punchResult {
 	result := make(chan punchResult, 1)
 	go func() {
-		pc, addr, err := Punch(conn, []netip.AddrPort{peer}, code)
+		pc, addr, err := Punch(conn, []netip.AddrPort{peer}, testInvite, role)
 		result <- punchResult{pc, addr, err}
 	}()
 	return result
@@ -46,8 +51,9 @@ func TestRoomTransfer(t *testing.T) {
 	go Serve(serverConn)
 	rawReceiver, receiverAddr := listen(t)
 	rawSender, senderAddr := listen(t)
-	receiverConn := &lossyPunchConn{PacketConn: rawReceiver, server: serverAddr, drop: 3}
-	senderConn := &lossyPunchConn{PacketConn: rawSender, server: serverAddr, drop: 2}
+	var tap wiretap
+	receiverConn := &lossyPunchConn{PacketConn: rawReceiver, server: serverAddr, drop: 3, tap: &tap}
+	senderConn := &lossyPunchConn{PacketConn: rawSender, server: serverAddr, drop: 2, tap: &tap}
 
 	room, err := CreateRoom(receiverConn, serverAddr)
 	if err != nil {
@@ -62,6 +68,7 @@ func TestRoomTransfer(t *testing.T) {
 		t.Fatalf("WaitPeer = %v, %v, want %v", peerOfReceiver, err, senderAddr)
 	}
 
+	invite := Invite{RoomCode: room.Code, Secret: secure.Secret{1, 2, 3}}
 	want := bytes.Repeat([]byte("p2p-drop"), 5000)
 	dir := t.TempDir()
 	inPath := filepath.Join(dir, "in")
@@ -81,13 +88,13 @@ func TestRoomTransfer(t *testing.T) {
 
 	received := make(chan error, 1)
 	go func() {
-		pc, _, err := Punch(receiverConn, peerOfReceiver, room.Code)
+		pc, _, err := Punch(receiverConn, peerOfReceiver, invite, secure.Receiver)
 		if err == nil {
 			err = rudp.Receive(pc, out)
 		}
 		received <- err
 	}()
-	pc, peer, err := Punch(senderConn, peerOfSender, room.Code)
+	pc, peer, err := Punch(senderConn, peerOfSender, invite, secure.Sender)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,6 +107,30 @@ func TestRoomTransfer(t *testing.T) {
 	if got, err := os.ReadFile(out.Name()); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("received file differs, error = %v", err)
 	}
+	// Neither the file nor the secret may appear on the wire.
+	secret := strings.SplitN(invite.String(), "-", 2)[1]
+	for _, leak := range [][]byte{want[:16], invite.Secret[:], []byte(secret)} {
+		if bytes.Contains(tap.data, leak) {
+			t.Fatalf("found %q in the traffic", leak)
+		}
+	}
+	if tap.largest > 1200 {
+		t.Fatalf("sent a datagram of %d bytes", tap.largest)
+	}
+}
+
+// wiretap records everything both clients send.
+type wiretap struct {
+	mu      sync.Mutex
+	data    []byte
+	largest int
+}
+
+func (w *wiretap) record(datagram []byte) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.data = append(w.data, datagram...)
+	w.largest = max(w.largest, len(datagram))
 }
 
 // A NAT may give the peer another port than the one the server saw.
@@ -107,8 +138,8 @@ func TestPunchLearnsNewAddress(t *testing.T) {
 	a, aAddr := listen(t)
 	b, bAddr := listen(t)
 	_, stale := listen(t) // The address the server reported for b: nobody answers.
-	first := startPunch(a, stale, "ROOMCODE")
-	second := startPunch(b, aAddr, "ROOMCODE")
+	first := startPunch(a, stale, secure.Receiver)
+	second := startPunch(b, aAddr, secure.Sender)
 
 	for range 2 {
 		select {
@@ -133,50 +164,74 @@ func TestPunchIgnoresItself(t *testing.T) {
 	b, bAddr := listen(t)
 	go func() {
 		time.Sleep(3 * punchInterval)
-		if pc, _, err := Punch(b, []netip.AddrPort{bAddr, aAddr}, "ROOMCODE"); err == nil {
+		if pc, _, err := Punch(b, []netip.AddrPort{bAddr, aAddr}, testInvite, secure.Sender); err == nil {
 			pc.ReadFrom(make([]byte, maxMessageSize+1))
 		}
 	}()
-	_, peer, err := Punch(a, []netip.AddrPort{aAddr, bAddr}, "ROOMCODE")
+	_, peer, err := Punch(a, []netip.AddrPort{aAddr, bAddr}, testInvite, secure.Receiver)
 	if err != nil || peer != bAddr {
 		t.Fatalf("connected to %v, error %v, want %v", peer, err, bAddr)
 	}
 }
 
-// After Punch returns, PeerConn must answer PUNCH and hide it from RUDP, and
-// must drop RUDP packets from addresses that did not prove the room code.
+// After Punch returns, PeerConn must answer PUNCH, hide it from RUDP, and drop
+// everything that the peer did not authenticate.
 func TestPeerConnSeparatesTraffic(t *testing.T) {
 	a, aAddr := listen(t)
 	b, _ := listen(t)
-	stranger, _ := listen(t)
-	pc := newPeerConn(a, "ROOMCODE")
+	receiver := newPeerConn(a, testInvite, secure.Receiver)
+	sender := newPeerConn(b, testInvite, secure.Sender)
+	stranger := newPeerConn(b, Invite{RoomCode: testInvite.RoomCode}, secure.Sender)
 	to := net.UDPAddrFromAddrPort(aAddr)
-	for _, d := range []struct {
-		conn net.PacketConn
-		body string
-	}{
-		{stranger, `{"type":"PUNCH","room_code":"WRONG"}`},
-		{stranger, "PD from a stranger"},
-		{b, "PD too early"},
-		{b, `{"type":"PUNCH","room_code":"ROOMCODE"}`},
-		{b, "garbage"},
-		{b, "PD expected"},
-	} {
-		if _, err := d.conn.WriteTo([]byte(d.body), to); err != nil {
+	raw := func(datagram []byte) {
+		t.Helper()
+		if _, err := b.WriteTo(datagram, to); err != nil {
 			t.Fatal(err)
 		}
 	}
+	session, err := secure.NewSession(testInvite.Secret, secure.Sender, sender.id, receiver.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := stranger.signal(punch, aAddr); err != nil { // Knows only the room code.
+		t.Fatal(err)
+	}
+	raw(session.Seal([]byte("too early"))) // The receiver has no keys yet.
+	if err := sender.signal(punch, aAddr); err != nil {
+		t.Fatal(err)
+	}
+	raw([]byte("garbage"))
+	raw([]byte("PD plaintext"))
+	raw(session.Seal([]byte("expected")))
 
 	buf := make([]byte, maxMessageSize+1)
-	pc.SetReadDeadline(time.Now().Add(5 * time.Second))
-	n, _, err := pc.ReadFrom(buf)
-	if err != nil || string(buf[:n]) != "PD expected" {
+	receiver.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, _, err := receiver.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "expected" {
 		t.Fatalf("ReadFrom returned %q, %v", buf[:n], err)
 	}
-	b.SetReadDeadline(time.Now().Add(5 * time.Second))
-	n, _, err = b.ReadFrom(buf)
-	if err != nil || string(buf[:n]) != `{"type":"PUNCH_ACK","session":"`+pc.session+`","room_code":"ROOMCODE"}` {
-		t.Fatalf("b got %q, %v", buf[:n], err)
+	sender.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if event, _, _, err := sender.next(); err != nil || event != punchAck {
+		t.Fatalf("sender got %q, %v, want PUNCH_ACK", event, err)
+	}
+	if !receiver.wrongSecret {
+		t.Fatal("the wrong secret was not noticed")
+	}
+}
+
+func TestInvite(t *testing.T) {
+	code := testInvite.String()
+	if len(code) != 8+1+26 {
+		t.Fatalf("code %q has %d characters", code, len(code))
+	}
+	if got, err := ParseInvite(" " + strings.ToLower(code) + "\n"); err != nil || got != testInvite {
+		t.Fatalf("ParseInvite = %+v, %v", got, err)
+	}
+	for _, bad := range []string{"", "ROOMCODE", "ROOMCODE-", code[:len(code)-1], code + "A", "ROOM CODE-" + code[9:], code[8:]} {
+		if _, err := ParseInvite(bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
 	}
 }
 
@@ -184,7 +239,7 @@ func TestPunchTimesOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn := &silentConn{}
 		began := time.Now()
-		_, _, err := Punch(conn, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:8002")}, "ROOMCODE")
+		_, _, err := Punch(conn, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:8002")}, testInvite, secure.Sender)
 		if !errors.Is(err, ErrNoDirectPath) {
 			t.Fatalf("error = %v, want ErrNoDirectPath", err)
 		}
@@ -215,9 +270,11 @@ type lossyPunchConn struct {
 	net.PacketConn
 	server netip.AddrPort
 	drop   int
+	tap    *wiretap
 }
 
 func (c *lossyPunchConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
+	c.tap.record(buf)
 	if to, _ := addrPort(addr); to != c.server && c.drop > 0 {
 		c.drop--
 		return len(buf), nil

@@ -71,7 +71,7 @@ func runSend(args []string) error {
 	listenAddr := flags.String("listen", defaultSendAddr, "local UDP address")
 	peerAddr := flags.String("peer", defaultReceiverAddr, "receiver UDP address for a transfer without a server")
 	serverAddr := flags.String("server", "", "room server UDP address")
-	code := flags.String("code", "", "room code printed by the receiver")
+	code := flags.String("code", "", "code printed by the receiver")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
