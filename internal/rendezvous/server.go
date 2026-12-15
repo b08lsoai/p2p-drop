@@ -6,11 +6,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
+	"time"
+)
+
+const (
+	// The receiver repeats CREATE every second while it waits, so a silent
+	// room means that the receiver is gone or both clients have met.
+	roomTimeout   = 30 * time.Second
+	sweepInterval = time.Second
+	maxRooms      = 10000 // Bounds memory under a flood of CREATE requests.
+	maxSessionLen = 64
 )
 
 type room struct {
+	session      string
+	lastSeen     time.Time
 	receiverAddr netip.AddrPort
 	senderAddr   netip.AddrPort
 }
@@ -23,6 +36,7 @@ type response struct {
 type server struct {
 	rooms           map[string]room
 	codesByReceiver map[netip.AddrPort]string
+	lastSweep       time.Time
 }
 
 // Serve handles signaling on an open UDP socket, which the caller owns.
@@ -56,15 +70,17 @@ func Serve(conn net.PacketConn) error {
 		}
 		source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
 
+		s.removeSilentRooms(time.Now())
 		var replies []response
 		switch request.Type {
 		case create:
-			if request.RoomCode != "" {
+			if request.RoomCode != "" || len(request.Session) > maxSessionLen {
 				continue
 			}
-			reply, err := s.handleCreate(source)
+			reply, err := s.handleCreate(source, request.Session)
 			if err != nil {
-				return err
+				log.Printf("CREATE from %v: %v", source, err)
+				continue
 			}
 			replies = []response{{to: source, message: reply}}
 			if r := s.rooms[reply.RoomCode]; r.senderAddr.IsValid() {
@@ -84,21 +100,50 @@ func Serve(conn net.PacketConn) error {
 				if errors.Is(err, net.ErrClosed) {
 					return nil
 				}
-				return fmt.Errorf("send %s: %w", reply.message.Type, err)
+				// One unreachable client must not stop the server for the others.
+				log.Printf("send %s to %v: %v", reply.message.Type, reply.to, err)
 			}
 		}
 	}
 }
 
+// removeSilentRooms drops rooms whose clients sent nothing for roomTimeout.
+func (s *server) removeSilentRooms(now time.Time) {
+	if now.Sub(s.lastSweep) < sweepInterval {
+		return
+	}
+	s.lastSweep = now
+	for code, r := range s.rooms {
+		if now.Sub(r.lastSeen) >= roomTimeout {
+			s.removeRoom(code)
+		}
+	}
+}
+
+func (s *server) removeRoom(code string) {
+	delete(s.codesByReceiver, s.rooms[code].receiverAddr)
+	delete(s.rooms, code)
+}
+
 // handleCreate uses the source address observed by the UDP socket.
-func (s *server) handleCreate(from netip.AddrPort) (message, error) {
+func (s *server) handleCreate(from netip.AddrPort, session string) (message, error) {
 	if !from.IsValid() || from.Port() == 0 {
 		return message{}, errors.New("CREATE requires a valid UDP source address")
 	}
 
 	// A repeated CREATE can mean the first CREATED reply was lost.
 	if code, exists := s.codesByReceiver[from]; exists {
-		return message{Type: created, RoomCode: code}, nil
+		r := s.rooms[code]
+		if r.session == session {
+			r.lastSeen = time.Now()
+			s.rooms[code] = r
+			return message{Type: created, RoomCode: code}, nil
+		}
+		// The receiver was restarted. Its old room could still name an old sender.
+		s.removeRoom(code)
+	}
+	if len(s.rooms) >= maxRooms {
+		return message{}, errors.New("too many rooms")
 	}
 	if s.rooms == nil {
 		s.rooms = make(map[string]room)
@@ -115,24 +160,29 @@ func (s *server) handleCreate(from netip.AddrPort) (message, error) {
 			continue
 		}
 
-		s.rooms[code] = room{receiverAddr: from}
+		s.rooms[code] = room{session: session, lastSeen: time.Now(), receiverAddr: from}
 		s.codesByReceiver[from] = code
 		return message{Type: created, RoomCode: code}, nil
 	}
 }
 
-// handleJoin returns each participant's PEER message and its destination.
+// handleJoin returns each participant's PEER message and its destination,
+// or an ERROR for the client that cannot join.
 func (s *server) handleJoin(code string, from netip.AddrPort) []response {
 	r, exists := s.rooms[code]
-	if !exists || !from.IsValid() || from.Port() == 0 || from == r.receiverAddr {
+	if !from.IsValid() || from.Port() == 0 || from == r.receiverAddr {
 		return nil
+	}
+	if !exists {
+		return []response{errorResponse(from, code, roomNotFound)}
 	}
 	// A repeated JOIN from the same sender can request both replies again.
 	if r.senderAddr.IsValid() && r.senderAddr != from {
-		return nil
+		return []response{errorResponse(from, code, roomBusy)}
 	}
 
 	r.senderAddr = from
+	r.lastSeen = time.Now()
 	s.rooms[code] = r
 	return []response{
 		peerResponse(r.receiverAddr, r.senderAddr, code),
@@ -142,4 +192,8 @@ func (s *server) handleJoin(code string, from netip.AddrPort) []response {
 
 func peerResponse(to, other netip.AddrPort, code string) response {
 	return response{to: to, message: message{Type: peer, RoomCode: code, PeerAddr: other.String()}}
+}
+
+func errorResponse(to netip.AddrPort, code, reason string) response {
+	return response{to: to, message: message{Type: failed, RoomCode: code, Reason: reason}}
 }

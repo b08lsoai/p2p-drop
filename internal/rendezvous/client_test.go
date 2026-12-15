@@ -20,15 +20,15 @@ func TestCreateRoomRetriesAndChecksServer(t *testing.T) {
 		{from, `{"type":"CREATED","room_code":"ROOMCODE"}`},
 	}}
 
-	code, err := CreateRoom(conn, serverAddr)
-	if err != nil || code != "ROOMCODE" {
-		t.Fatalf("CreateRoom returned code %q, error %v", code, err)
+	room, err := CreateRoom(conn, serverAddr)
+	if err != nil || room.Code != "ROOMCODE" || room.session == "" {
+		t.Fatalf("CreateRoom returned %+v, error %v", room, err)
 	}
 	if len(conn.outgoing) != 2 {
 		t.Fatalf("sent %d requests, want 2", len(conn.outgoing))
 	}
 	for _, datagram := range conn.outgoing {
-		if datagram.body != `{"type":"CREATE"}` || datagram.addr.String() != serverAddr.String() {
+		if datagram.body != `{"type":"CREATE","session":"`+room.session+`"}` || datagram.addr.String() != serverAddr.String() {
 			t.Fatalf("unexpected request %q to %v", datagram.body, datagram.addr)
 		}
 	}
@@ -40,9 +40,9 @@ func TestCreateRoomRetriesAndChecksServer(t *testing.T) {
 func TestCreateRoomTimesOut(t *testing.T) {
 	conn := &roomTestConn{}
 	serverAddr := netip.MustParseAddrPort("127.0.0.1:9000")
-	code, err := CreateRoom(conn, serverAddr)
-	if code != "" || !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("expected a timeout, got code %q and error %v", code, err)
+	room, err := CreateRoom(conn, serverAddr)
+	if room.Code != "" || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected a timeout, got code %q and error %v", room.Code, err)
 	}
 	if len(conn.outgoing) != signalingAttempts {
 		t.Fatalf("sent %d requests, want %d", len(conn.outgoing), signalingAttempts)
@@ -59,7 +59,7 @@ func TestJoinRoomRetriesAndChecksPeerReply(t *testing.T) {
 		{from, `{"type":"PEER","room_code":"ROOMCODE","peer_addr":"[::1]:8002"}`},
 	}}
 
-	addr, err := JoinRoom(conn, serverAddr, "ROOMCODE")
+	addr, err := JoinRoom(conn, serverAddr, " roomcode ")
 	want := netip.MustParseAddrPort("[::1]:8002")
 	if err != nil || addr != want {
 		t.Fatalf("JoinRoom returned address %v, want %v, error %v", addr, want, err)
@@ -79,6 +79,37 @@ func TestJoinRoomRejectsEmptyCode(t *testing.T) {
 	serverAddr := netip.MustParseAddrPort("127.0.0.1:9000")
 	if addr, err := JoinRoom(conn, serverAddr, ""); err == nil || addr.IsValid() || len(conn.outgoing) != 0 {
 		t.Fatalf("empty code returned address %v, error %v, sent %d requests", addr, err, len(conn.outgoing))
+	}
+}
+
+func TestServerErrorsEndWaiting(t *testing.T) {
+	serverAddr := netip.MustParseAddrPort("127.0.0.1:9000")
+	from := net.UDPAddrFromAddrPort(serverAddr)
+	join := func(conn net.PacketConn) error {
+		_, err := JoinRoom(conn, serverAddr, "ROOMCODE")
+		return err
+	}
+	wait := func(conn net.PacketConn) error {
+		_, err := WaitPeer(conn, serverAddr, Room{Code: "ROOMCODE", session: "A"})
+		return err
+	}
+	tests := []struct {
+		name  string
+		run   func(net.PacketConn) error
+		reply string
+		want  error
+	}{
+		{"unknown room", join, `{"type":"ERROR","room_code":"ROOMCODE","reason":"ROOM_NOT_FOUND"}`, ErrRoomNotFound},
+		{"busy room", join, `{"type":"ERROR","room_code":"ROOMCODE","reason":"ROOM_BUSY"}`, ErrRoomBusy},
+		{"server restarted", wait, `{"type":"CREATED","room_code":"OTHER"}`, ErrRoomLost},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := &roomTestConn{repliesAfterRetry: []testDatagram{{from, tt.reply}}}
+			if err := tt.run(conn); !errors.Is(err, tt.want) {
+				t.Fatalf("error = %v, want %v", err, tt.want)
+			}
+		})
 	}
 }
 

@@ -1,38 +1,61 @@
 package rendezvous
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 )
 
 const (
 	signalingAttempts     = 5
 	signalingReplyTimeout = time.Second
-	waitPeerAttempts      = 120
+	waitPeerAttempts      = 600 // Ten minutes for the sender to enter the code.
 )
 
-// CreateRoom sends CREATE and returns the code from CREATED. The caller owns
+var (
+	ErrRoomNotFound = errors.New("room not found: check the code and that the receiver is still waiting")
+	ErrRoomBusy     = errors.New("another sender has already joined this room")
+	ErrRoomLost     = errors.New("the server no longer has this room")
+)
+
+// Room identifies a room created by this receiver.
+type Room struct {
+	Code    string
+	session string
+}
+
+// CreateRoom sends CREATE and returns the room from CREATED. The caller owns
 // the UDP socket and can reuse it for the rest of the transfer.
-func CreateRoom(conn net.PacketConn, serverAddr netip.AddrPort) (string, error) {
-	reply, err := requestRoom(conn, serverAddr, message{Type: create}, created, signalingAttempts, func(reply message) bool {
-		return reply.RoomCode != "" && reply.PeerAddr == ""
+func CreateRoom(conn net.PacketConn, serverAddr netip.AddrPort) (Room, error) {
+	room := Room{session: rand.Text()}
+	reply, err := requestRoom(conn, serverAddr, message{Type: create, Session: room.session}, created, signalingAttempts, func(reply message) (bool, error) {
+		return reply.Type == created && reply.RoomCode != "", nil
 	})
-	return reply.RoomCode, err
+	room.Code = reply.RoomCode
+	return room, err
 }
 
 // JoinRoom sends JOIN and returns the address of the receiver in that room.
 func JoinRoom(conn net.PacketConn, serverAddr netip.AddrPort, roomCode string) (netip.AddrPort, error) {
+	// People type codes in any case, but the server compares them exactly.
+	roomCode = NormalizeCode(roomCode)
 	return requestPeer(conn, serverAddr, message{Type: join, RoomCode: roomCode}, roomCode, signalingAttempts)
 }
 
+// NormalizeCode returns a typed room code in the form the server uses.
+func NormalizeCode(code string) string {
+	return strings.ToUpper(strings.TrimSpace(code))
+}
+
 // WaitPeer polls for the sender's address using the socket that created the room.
-func WaitPeer(conn net.PacketConn, serverAddr netip.AddrPort, roomCode string) (netip.AddrPort, error) {
-	return requestPeer(conn, serverAddr, message{Type: create}, roomCode, waitPeerAttempts)
+func WaitPeer(conn net.PacketConn, serverAddr netip.AddrPort, room Room) (netip.AddrPort, error) {
+	return requestPeer(conn, serverAddr, message{Type: create, Session: room.session}, room.Code, waitPeerAttempts)
 }
 
 func requestPeer(conn net.PacketConn, serverAddr netip.AddrPort, request message, roomCode string, attempts int) (netip.AddrPort, error) {
@@ -41,21 +64,39 @@ func requestPeer(conn net.PacketConn, serverAddr netip.AddrPort, request message
 	}
 
 	var peerAddr netip.AddrPort
-	_, err := requestRoom(conn, serverAddr, request, peer, attempts, func(reply message) bool {
+	_, err := requestRoom(conn, serverAddr, request, peer, attempts, func(reply message) (bool, error) {
+		if reply.Type == created && request.Type == create && reply.RoomCode != roomCode {
+			return false, ErrRoomLost // For example, the server was restarted.
+		}
 		if reply.RoomCode != roomCode {
-			return false
+			return false, nil
+		}
+		if reply.Type == failed && request.Type == join {
+			switch reply.Reason {
+			case roomNotFound:
+				return false, ErrRoomNotFound
+			case roomBusy:
+				return false, ErrRoomBusy
+			}
+			return false, fmt.Errorf("server rejected JOIN: %q", reply.Reason)
+		}
+		if reply.Type != peer {
+			return false, nil
 		}
 		addr, err := netip.ParseAddrPort(reply.PeerAddr)
 		if err != nil || addr.Port() == 0 {
-			return false
+			return false, nil
 		}
 		peerAddr = addr
-		return true
+		return true, nil
 	})
 	return peerAddr, err
 }
 
-func requestRoom(conn net.PacketConn, serverAddr netip.AddrPort, request message, want messageType, attempts int, validReply func(message) bool) (message, error) {
+// requestRoom repeats a request until check accepts a reply or returns an error.
+// check sees every well-formed message from the server; want names the expected
+// one in error messages.
+func requestRoom(conn net.PacketConn, serverAddr netip.AddrPort, request message, want messageType, attempts int, check func(message) (bool, error)) (message, error) {
 	if !serverAddr.IsValid() || serverAddr.Port() == 0 {
 		return message{}, fmt.Errorf("%s requires a valid UDP server address", request.Type)
 	}
@@ -94,10 +135,16 @@ func requestRoom(conn net.PacketConn, serverAddr netip.AddrPort, request message
 			}
 
 			var reply message
-			if err := json.Unmarshal(buf[:n], &reply); err != nil || reply.Type != want || !validReply(reply) {
+			if err := json.Unmarshal(buf[:n], &reply); err != nil {
 				continue
 			}
-			return reply, nil
+			accepted, err := check(reply)
+			if err != nil {
+				return message{}, err
+			}
+			if accepted {
+				return reply, nil
+			}
 		}
 	}
 	return message{}, fmt.Errorf("waiting for %s after %d attempts: %w", want, attempts, os.ErrDeadlineExceeded)
