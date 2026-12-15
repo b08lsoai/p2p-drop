@@ -34,18 +34,19 @@ type Room struct {
 // the UDP socket and can reuse it for the rest of the transfer.
 func CreateRoom(conn net.PacketConn, serverAddr netip.AddrPort) (Room, error) {
 	room := Room{session: rand.Text()}
-	reply, err := requestRoom(conn, serverAddr, message{Type: create, Session: room.session}, created, signalingAttempts, func(reply message) (bool, error) {
+	reply, err := requestRoom(conn, serverAddr, message{Type: create, Session: room.session, LocalAddrs: localAddrs(conn)}, created, signalingAttempts, func(reply message) (bool, error) {
 		return reply.Type == created && reply.RoomCode != "", nil
 	})
 	room.Code = reply.RoomCode
 	return room, err
 }
 
-// JoinRoom sends JOIN and returns the address of the receiver in that room.
-func JoinRoom(conn net.PacketConn, serverAddr netip.AddrPort, roomCode string) (netip.AddrPort, error) {
+// JoinRoom sends JOIN and returns the addresses where the receiver in that room
+// may be reached: the external one first, then private ones on a shared LAN.
+func JoinRoom(conn net.PacketConn, serverAddr netip.AddrPort, roomCode string) ([]netip.AddrPort, error) {
 	// People type codes in any case, but the server compares them exactly.
 	roomCode = NormalizeCode(roomCode)
-	return requestPeer(conn, serverAddr, message{Type: join, RoomCode: roomCode}, roomCode, signalingAttempts)
+	return requestPeer(conn, serverAddr, message{Type: join, RoomCode: roomCode, LocalAddrs: localAddrs(conn)}, roomCode, signalingAttempts)
 }
 
 // NormalizeCode returns a typed room code in the form the server uses.
@@ -53,17 +54,17 @@ func NormalizeCode(code string) string {
 	return strings.ToUpper(strings.TrimSpace(code))
 }
 
-// WaitPeer polls for the sender's address using the socket that created the room.
-func WaitPeer(conn net.PacketConn, serverAddr netip.AddrPort, room Room) (netip.AddrPort, error) {
-	return requestPeer(conn, serverAddr, message{Type: create, Session: room.session}, room.Code, waitPeerAttempts)
+// WaitPeer polls for the sender's addresses using the socket that created the room.
+func WaitPeer(conn net.PacketConn, serverAddr netip.AddrPort, room Room) ([]netip.AddrPort, error) {
+	return requestPeer(conn, serverAddr, message{Type: create, Session: room.session, LocalAddrs: localAddrs(conn)}, room.Code, waitPeerAttempts)
 }
 
-func requestPeer(conn net.PacketConn, serverAddr netip.AddrPort, request message, roomCode string, attempts int) (netip.AddrPort, error) {
+func requestPeer(conn net.PacketConn, serverAddr netip.AddrPort, request message, roomCode string, attempts int) ([]netip.AddrPort, error) {
 	if roomCode == "" {
-		return netip.AddrPort{}, errors.New("room code is required")
+		return nil, errors.New("room code is required")
 	}
 
-	var peerAddr netip.AddrPort
+	var candidates []netip.AddrPort
 	_, err := requestRoom(conn, serverAddr, request, peer, attempts, func(reply message) (bool, error) {
 		if reply.Type == created && request.Type == create && reply.RoomCode != roomCode {
 			return false, ErrRoomLost // For example, the server was restarted.
@@ -87,10 +88,10 @@ func requestPeer(conn net.PacketConn, serverAddr netip.AddrPort, request message
 		if err != nil || addr.Port() == 0 {
 			return false, nil
 		}
-		peerAddr = addr
+		candidates = append([]netip.AddrPort{unmap(addr)}, parseLocalAddrs(reply.LocalAddrs)...)
 		return true, nil
 	})
-	return peerAddr, err
+	return candidates, err
 }
 
 // requestRoom repeats a request until check accepts a reply or returns an error.

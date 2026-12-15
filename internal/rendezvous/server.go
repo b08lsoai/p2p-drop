@@ -26,6 +26,9 @@ type room struct {
 	lastSeen     time.Time
 	receiverAddr netip.AddrPort
 	senderAddr   netip.AddrPort
+
+	receiverLocal []netip.AddrPort
+	senderLocal   []netip.AddrPort
 }
 
 type response struct {
@@ -37,6 +40,7 @@ type server struct {
 	rooms           map[string]room
 	codesByReceiver map[netip.AddrPort]string
 	lastSweep       time.Time
+	limiter         rateLimiter
 }
 
 // Serve handles signaling on an open UDP socket, which the caller owns.
@@ -56,39 +60,40 @@ func Serve(conn net.PacketConn) error {
 			continue
 		}
 
+		source, ok := addrPort(from)
+		if !ok || !source.IsValid() || source.Port() == 0 {
+			continue
+		}
+		now := time.Now()
+		s.sweep(now)
+		// No reply here: answering a flood would only double it.
+		if !s.limiter.allow(source.Addr(), now) {
+			continue
+		}
 		var request message
 		if err := json.Unmarshal(buf[:n], &request); err != nil || request.PeerAddr != "" {
 			continue
 		}
-		addr, ok := from.(*net.UDPAddr)
-		if !ok || addr == nil {
-			continue
-		}
-		source := addr.AddrPort()
-		if !source.IsValid() || source.Port() == 0 {
-			continue
-		}
-		source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+		local := parseLocalAddrs(request.LocalAddrs)
 
-		s.removeSilentRooms(time.Now())
 		var replies []response
 		switch request.Type {
 		case create:
 			if request.RoomCode != "" || len(request.Session) > maxSessionLen {
 				continue
 			}
-			reply, err := s.handleCreate(source, request.Session)
+			reply, err := s.handleCreate(source, request.Session, local)
 			if err != nil {
 				log.Printf("CREATE from %v: %v", source, err)
 				continue
 			}
 			replies = []response{{to: source, message: reply}}
 			if r := s.rooms[reply.RoomCode]; r.senderAddr.IsValid() {
-				replies = append(replies, peerResponse(r.receiverAddr, r.senderAddr, reply.RoomCode))
+				replies = append(replies, r.peerForReceiver(reply.RoomCode))
 			}
 		case join:
 			if request.RoomCode != "" {
-				replies = s.handleJoin(request.RoomCode, source)
+				replies = s.handleJoin(request.RoomCode, source, local)
 			}
 		}
 		for _, reply := range replies {
@@ -107,12 +112,13 @@ func Serve(conn net.PacketConn) error {
 	}
 }
 
-// removeSilentRooms drops rooms whose clients sent nothing for roomTimeout.
-func (s *server) removeSilentRooms(now time.Time) {
+// sweep drops rooms whose clients sent nothing for roomTimeout and idle rate limits.
+func (s *server) sweep(now time.Time) {
 	if now.Sub(s.lastSweep) < sweepInterval {
 		return
 	}
 	s.lastSweep = now
+	s.limiter.sweep(now)
 	for code, r := range s.rooms {
 		if now.Sub(r.lastSeen) >= roomTimeout {
 			s.removeRoom(code)
@@ -126,7 +132,7 @@ func (s *server) removeRoom(code string) {
 }
 
 // handleCreate uses the source address observed by the UDP socket.
-func (s *server) handleCreate(from netip.AddrPort, session string) (message, error) {
+func (s *server) handleCreate(from netip.AddrPort, session string, local []netip.AddrPort) (message, error) {
 	if !from.IsValid() || from.Port() == 0 {
 		return message{}, errors.New("CREATE requires a valid UDP source address")
 	}
@@ -160,7 +166,7 @@ func (s *server) handleCreate(from netip.AddrPort, session string) (message, err
 			continue
 		}
 
-		s.rooms[code] = room{session: session, lastSeen: time.Now(), receiverAddr: from}
+		s.rooms[code] = room{session: session, lastSeen: time.Now(), receiverAddr: from, receiverLocal: local}
 		s.codesByReceiver[from] = code
 		return message{Type: created, RoomCode: code}, nil
 	}
@@ -168,7 +174,7 @@ func (s *server) handleCreate(from netip.AddrPort, session string) (message, err
 
 // handleJoin returns each participant's PEER message and its destination,
 // or an ERROR for the client that cannot join.
-func (s *server) handleJoin(code string, from netip.AddrPort) []response {
+func (s *server) handleJoin(code string, from netip.AddrPort, local []netip.AddrPort) []response {
 	r, exists := s.rooms[code]
 	if !from.IsValid() || from.Port() == 0 || from == r.receiverAddr {
 		return nil
@@ -182,16 +188,33 @@ func (s *server) handleJoin(code string, from netip.AddrPort) []response {
 	}
 
 	r.senderAddr = from
+	r.senderLocal = local
 	r.lastSeen = time.Now()
 	s.rooms[code] = r
 	return []response{
-		peerResponse(r.receiverAddr, r.senderAddr, code),
-		peerResponse(r.senderAddr, r.receiverAddr, code),
+		r.peerForReceiver(code),
+		r.peerForSender(code),
 	}
 }
 
-func peerResponse(to, other netip.AddrPort, code string) response {
-	return response{to: to, message: message{Type: peer, RoomCode: code, PeerAddr: other.String()}}
+func (r room) peerForReceiver(code string) response {
+	return peerResponse(r.receiverAddr, r.senderAddr, r.senderLocal, code)
+}
+
+func (r room) peerForSender(code string) response {
+	return peerResponse(r.senderAddr, r.receiverAddr, r.receiverLocal, code)
+}
+
+// peerResponse reveals private addresses only to a client behind the same
+// external IP. For anyone else they are useless and expose the home network.
+func peerResponse(to, other netip.AddrPort, local []netip.AddrPort, code string) response {
+	m := message{Type: peer, RoomCode: code, PeerAddr: other.String()}
+	if to.Addr() == other.Addr() {
+		for _, addr := range local {
+			m.LocalAddrs = append(m.LocalAddrs, addr.String())
+		}
+	}
+	return response{to: to, message: m}
 }
 
 func errorResponse(to netip.AddrPort, code, reason string) response {

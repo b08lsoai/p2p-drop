@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -15,7 +16,7 @@ import (
 func TestHandleCreate(t *testing.T) {
 	var s server
 	receiver := netip.MustParseAddrPort("127.0.0.1:8002")
-	reply, err := s.handleCreate(receiver, "A")
+	reply, err := s.handleCreate(receiver, "A", nil)
 	if err != nil || reply.Type != created || len(reply.RoomCode) != 8 {
 		t.Fatalf("CREATE reply = %+v, error = %v", reply, err)
 	}
@@ -23,13 +24,13 @@ func TestHandleCreate(t *testing.T) {
 		t.Fatalf("stored receiver = %v, want %v", got, receiver)
 	}
 
-	retry, err := s.handleCreate(receiver, "A")
-	if err != nil || retry != reply || len(s.rooms) != 1 {
+	retry, err := s.handleCreate(receiver, "A", nil)
+	if err != nil || !reflect.DeepEqual(retry, reply) || len(s.rooms) != 1 {
 		t.Fatalf("retry reply = %+v, want %+v, rooms = %d, error = %v", retry, reply, len(s.rooms), err)
 	}
 
 	other := netip.MustParseAddrPort("127.0.0.1:8003")
-	second, err := s.handleCreate(other, "A")
+	second, err := s.handleCreate(other, "A", nil)
 	if err != nil || second.RoomCode == reply.RoomCode || s.rooms[second.RoomCode].receiverAddr != other {
 		t.Fatalf("CREATE for %v reply = %+v, error = %v", other, second, err)
 	}
@@ -38,7 +39,7 @@ func TestHandleCreate(t *testing.T) {
 func TestHandleCreateRejectsMissingPort(t *testing.T) {
 	var s server
 	from := netip.MustParseAddrPort("127.0.0.1:0")
-	if _, err := s.handleCreate(from, "A"); err == nil || len(s.rooms) != 0 {
+	if _, err := s.handleCreate(from, "A", nil); err == nil || len(s.rooms) != 0 {
 		t.Fatalf("CREATE accepted an invalid source address, error = %v", err)
 	}
 }
@@ -48,17 +49,17 @@ func TestHandleJoin(t *testing.T) {
 	receiver := netip.MustParseAddrPort("127.0.0.1:8002")
 	sender := netip.MustParseAddrPort("127.0.0.1:8001")
 	other := netip.MustParseAddrPort("127.0.0.1:8003")
-	created, err := s.handleCreate(receiver, "A")
+	created, err := s.handleCreate(receiver, "A", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	code := created.RoomCode
 
 	notFound := []response{{to: sender, message: message{Type: failed, RoomCode: "NONE", Reason: roomNotFound}}}
-	if got := s.handleJoin("NONE", sender); !slices.Equal(got, notFound) {
+	if got := s.handleJoin("NONE", sender, nil); !reflect.DeepEqual(got, notFound) {
 		t.Fatalf("replies for an unknown room = %+v, want %+v", got, notFound)
 	}
-	if got := s.handleJoin(code, receiver); len(got) != 0 {
+	if got := s.handleJoin(code, receiver, nil); len(got) != 0 {
 		t.Fatalf("unexpected replies when the receiver joins their own room: %+v", got)
 	}
 
@@ -66,14 +67,14 @@ func TestHandleJoin(t *testing.T) {
 		{to: receiver, message: message{Type: peer, RoomCode: code, PeerAddr: sender.String()}},
 		{to: sender, message: message{Type: peer, RoomCode: code, PeerAddr: receiver.String()}},
 	}
-	if got := s.handleJoin(code, sender); !slices.Equal(got, want) {
+	if got := s.handleJoin(code, sender, nil); !reflect.DeepEqual(got, want) {
 		t.Fatalf("JOIN replies = %+v, want %+v", got, want)
 	}
-	if got := s.handleJoin(code, sender); !slices.Equal(got, want) {
+	if got := s.handleJoin(code, sender, nil); !reflect.DeepEqual(got, want) {
 		t.Fatalf("repeat JOIN replies = %+v, want %+v", got, want)
 	}
 	busy := []response{{to: other, message: message{Type: failed, RoomCode: code, Reason: roomBusy}}}
-	if got := s.handleJoin(code, other); !slices.Equal(got, busy) || s.rooms[code].senderAddr != sender {
+	if got := s.handleJoin(code, other, nil); !reflect.DeepEqual(got, busy) || s.rooms[code].senderAddr != sender {
 		t.Fatalf("third client changed the room: replies = %+v, room = %+v", got, s.rooms[code])
 	}
 }
@@ -157,7 +158,7 @@ func TestServeJoin(t *testing.T) {
 		if err := json.Unmarshal([]byte(datagram.body), &reply); err != nil {
 			t.Fatal(err)
 		}
-		if datagram.addr.String() != expected.to.String() || reply != expected.message {
+		if datagram.addr.String() != expected.to.String() || !reflect.DeepEqual(reply, expected.message) {
 			t.Fatalf("reply = %+v to %v, want %+v", reply, datagram.addr, expected)
 		}
 	}
@@ -167,13 +168,13 @@ func TestServeJoin(t *testing.T) {
 func TestNewSessionReplacesRoom(t *testing.T) {
 	var s server
 	receiver := netip.MustParseAddrPort("127.0.0.1:8002")
-	first, err := s.handleCreate(receiver, "A")
+	first, err := s.handleCreate(receiver, "A", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.handleJoin(first.RoomCode, netip.MustParseAddrPort("127.0.0.1:8001"))
+	s.handleJoin(first.RoomCode, netip.MustParseAddrPort("127.0.0.1:8001"), nil)
 
-	second, err := s.handleCreate(receiver, "B")
+	second, err := s.handleCreate(receiver, "B", nil)
 	if err != nil || second.RoomCode == first.RoomCode || len(s.rooms) != 1 {
 		t.Fatalf("second room = %+v, first = %+v, rooms = %d, error = %v", second, first, len(s.rooms), err)
 	}
@@ -187,12 +188,12 @@ func TestSilentRoomsExpire(t *testing.T) {
 		var s server
 		waiting := netip.MustParseAddrPort("127.0.0.1:8002")
 		gone := netip.MustParseAddrPort("127.0.0.1:8003")
-		kept, _ := s.handleCreate(waiting, "A")
-		lost, _ := s.handleCreate(gone, "A")
+		kept, _ := s.handleCreate(waiting, "A", nil)
+		lost, _ := s.handleCreate(gone, "A", nil)
 		for range 60 {
 			time.Sleep(time.Second)
-			s.handleCreate(waiting, "A")
-			s.removeSilentRooms(time.Now())
+			s.handleCreate(waiting, "A", nil)
+			s.sweep(time.Now())
 		}
 		if _, exists := s.rooms[kept.RoomCode]; !exists {
 			t.Fatal("removed a room whose receiver keeps polling")
@@ -229,6 +230,89 @@ func (c *unreachableConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
 		return 0, errors.New("network is unreachable")
 	}
 	return c.testPacketConn.WriteTo(buf, addr)
+}
+
+// Private addresses go only to a peer behind the same external IP.
+func TestLocalAddrsStayInsideSharedNetwork(t *testing.T) {
+	receiver := netip.MustParseAddrPort("198.51.100.1:8002")
+	receiverLocal := []netip.AddrPort{netip.MustParseAddrPort("192.168.1.2:8002")}
+	senderLocal := []netip.AddrPort{netip.MustParseAddrPort("192.168.1.3:8001")}
+	for _, tt := range []struct {
+		sender string
+		shared bool
+	}{
+		{"198.51.100.1:8001", true},
+		{"198.51.100.2:8001", false},
+	} {
+		var s server
+		room, err := s.handleCreate(receiver, "A", receiverLocal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := s.handleJoin(room.RoomCode, netip.MustParseAddrPort(tt.sender), senderLocal)
+		var toReceiver, toSender []string
+		if tt.shared {
+			toReceiver, toSender = []string{"192.168.1.3:8001"}, []string{"192.168.1.2:8002"}
+		}
+		if len(got) != 2 || !slices.Equal(got[0].message.LocalAddrs, toReceiver) || !slices.Equal(got[1].message.LocalAddrs, toSender) {
+			t.Fatalf("sender %s: replies = %+v", tt.sender, got)
+		}
+	}
+}
+
+func TestParseLocalAddrsRejectsOthers(t *testing.T) {
+	got := parseLocalAddrs([]string{"8.8.8.8:53", "127.0.0.1:1", "224.0.0.1:1", "10.0.0.1:0", "bad", "[::ffff:10.0.0.2]:7", "[fd00::1]:7"})
+	want := []netip.AddrPort{netip.MustParseAddrPort("10.0.0.2:7"), netip.MustParseAddrPort("[fd00::1]:7")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestRateLimiter(t *testing.T) {
+	var l rateLimiter
+	now := time.Unix(0, 0)
+	count := func(addr string, requests int) (allowed int) {
+		for range requests {
+			if l.allow(netip.MustParseAddr(addr), now) {
+				allowed++
+			}
+		}
+		return allowed
+	}
+	if got := count("198.51.100.1", 100); got != requestBurst {
+		t.Fatalf("allowed %d requests at once, want %d", got, requestBurst)
+	}
+	if got := count("198.51.100.2", 1); got != 1 {
+		t.Fatal("one client exhausted the limit of another")
+	}
+	count("2001:db8::1", 100)
+	if got := count("2001:db8::2", 1); got != 0 {
+		t.Fatal("addresses in one /64 have separate limits")
+	}
+	now = now.Add(time.Second)
+	if got := count("198.51.100.1", 100); got != requestRate {
+		t.Fatalf("allowed %d requests after a second, want %d", got, requestRate)
+	}
+	now = now.Add(time.Minute)
+	if l.sweep(now); len(l.buckets) != 0 {
+		t.Fatalf("kept %d idle buckets", len(l.buckets))
+	}
+}
+
+func TestServeDropsFlood(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("198.51.100.1:8002"))
+		conn := &testPacketConn{}
+		for range 10 * requestBurst {
+			conn.incoming = append(conn.incoming, testDatagram{addr, `{"type":"CREATE"}`})
+		}
+		if err := Serve(conn); err != nil {
+			t.Fatal(err)
+		}
+		if len(conn.outgoing) != requestBurst {
+			t.Fatalf("answered %d requests, want %d", len(conn.outgoing), requestBurst)
+		}
+	})
 }
 
 type testDatagram struct {

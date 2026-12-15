@@ -23,7 +23,7 @@ type punchResult struct {
 func startPunch(conn net.PacketConn, peer netip.AddrPort, code string) <-chan punchResult {
 	result := make(chan punchResult, 1)
 	go func() {
-		pc, addr, err := Punch(conn, peer, code)
+		pc, addr, err := Punch(conn, []netip.AddrPort{peer}, code)
 		result <- punchResult{pc, addr, err}
 	}()
 	return result
@@ -54,11 +54,11 @@ func TestRoomTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	peerOfSender, err := JoinRoom(senderConn, serverAddr, room.Code)
-	if err != nil || peerOfSender != receiverAddr {
+	if err != nil || len(peerOfSender) != 1 || peerOfSender[0] != receiverAddr {
 		t.Fatalf("JoinRoom = %v, %v, want %v", peerOfSender, err, receiverAddr)
 	}
 	peerOfReceiver, err := WaitPeer(receiverConn, serverAddr, room)
-	if err != nil || peerOfReceiver != senderAddr {
+	if err != nil || len(peerOfReceiver) != 1 || peerOfReceiver[0] != senderAddr {
 		t.Fatalf("WaitPeer = %v, %v, want %v", peerOfReceiver, err, senderAddr)
 	}
 
@@ -126,13 +126,30 @@ func TestPunchLearnsNewAddress(t *testing.T) {
 	}
 }
 
+// Both machines can have the same private address. Probes to it return to their
+// sender and must not look like a working path.
+func TestPunchIgnoresItself(t *testing.T) {
+	a, aAddr := listen(t)
+	b, bAddr := listen(t)
+	go func() {
+		time.Sleep(3 * punchInterval)
+		if pc, _, err := Punch(b, []netip.AddrPort{bAddr, aAddr}, "ROOMCODE"); err == nil {
+			pc.ReadFrom(make([]byte, maxMessageSize+1))
+		}
+	}()
+	_, peer, err := Punch(a, []netip.AddrPort{aAddr, bAddr}, "ROOMCODE")
+	if err != nil || peer != bAddr {
+		t.Fatalf("connected to %v, error %v, want %v", peer, err, bAddr)
+	}
+}
+
 // After Punch returns, PeerConn must answer PUNCH and hide it from RUDP, and
 // must drop RUDP packets from addresses that did not prove the room code.
 func TestPeerConnSeparatesTraffic(t *testing.T) {
 	a, aAddr := listen(t)
 	b, _ := listen(t)
 	stranger, _ := listen(t)
-	pc := &PeerConn{PacketConn: a, roomCode: "ROOMCODE", verified: make(map[netip.AddrPort]bool)}
+	pc := newPeerConn(a, "ROOMCODE")
 	to := net.UDPAddrFromAddrPort(aAddr)
 	for _, d := range []struct {
 		conn net.PacketConn
@@ -158,7 +175,7 @@ func TestPeerConnSeparatesTraffic(t *testing.T) {
 	}
 	b.SetReadDeadline(time.Now().Add(5 * time.Second))
 	n, _, err = b.ReadFrom(buf)
-	if err != nil || string(buf[:n]) != `{"type":"PUNCH_ACK","room_code":"ROOMCODE"}` {
+	if err != nil || string(buf[:n]) != `{"type":"PUNCH_ACK","session":"`+pc.session+`","room_code":"ROOMCODE"}` {
 		t.Fatalf("b got %q, %v", buf[:n], err)
 	}
 }
@@ -167,7 +184,7 @@ func TestPunchTimesOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn := &silentConn{}
 		began := time.Now()
-		_, _, err := Punch(conn, netip.MustParseAddrPort("127.0.0.1:8002"), "ROOMCODE")
+		_, _, err := Punch(conn, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:8002")}, "ROOMCODE")
 		if !errors.Is(err, ErrNoDirectPath) {
 			t.Fatalf("error = %v, want ErrNoDirectPath", err)
 		}

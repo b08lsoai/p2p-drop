@@ -32,11 +32,11 @@ func sendToRoom(filePath, listenAddr, serverAddr, code string) error {
 	defer conn.Close()
 
 	code = rendezvous.NormalizeCode(code)
-	peer, err := rendezvous.JoinRoom(conn, server, code)
+	candidates, err := rendezvous.JoinRoom(conn, server, code)
 	if err != nil {
 		return fmt.Errorf("join room: %w", err)
 	}
-	direct, peer, err := connect(conn, peer, code)
+	direct, peer, err := connect(conn, candidates, code)
 	if err != nil {
 		return err
 	}
@@ -68,11 +68,11 @@ func receiveFromRoom(outputPath, listenAddr, serverAddr string) error {
 		return fmt.Errorf("create room: %w", err)
 	}
 	fmt.Printf("Room code: %s\nWaiting for the sender\n", room.Code)
-	peer, err := rendezvous.WaitPeer(conn, server, room)
+	candidates, err := rendezvous.WaitPeer(conn, server, room)
 	if err != nil {
 		return fmt.Errorf("wait for sender: %w", err)
 	}
-	direct, _, err := connect(conn, peer, room.Code)
+	direct, _, err := connect(conn, candidates, room.Code)
 	if err != nil {
 		return err
 	}
@@ -88,9 +88,9 @@ func receiveFromRoom(outputPath, listenAddr, serverAddr string) error {
 	return receiveFile(direct, file, outputPath)
 }
 
-func connect(conn net.PacketConn, peer netip.AddrPort, code string) (*rendezvous.PeerConn, netip.AddrPort, error) {
-	fmt.Printf("Connecting to %s\n", peer)
-	direct, peer, err := rendezvous.Punch(conn, peer, code)
+func connect(conn net.PacketConn, candidates []netip.AddrPort, code string) (*rendezvous.PeerConn, netip.AddrPort, error) {
+	fmt.Printf("Connecting to %v\n", candidates)
+	direct, peer, err := rendezvous.Punch(conn, candidates, code)
 	if err != nil {
 		return nil, netip.AddrPort{}, fmt.Errorf("connect to peer: %w", err)
 	}

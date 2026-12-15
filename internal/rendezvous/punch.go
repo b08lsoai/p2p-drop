@@ -1,6 +1,7 @@
 package rendezvous
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ var ErrNoDirectPath = errors.New("no direct path to the peer")
 type PeerConn struct {
 	net.PacketConn
 	roomCode string
+	session  string // Marks our own signaling packets.
 	verified map[netip.AddrPort]bool
 }
 
@@ -39,9 +41,12 @@ type PeerConn struct {
 // our NAT for the peer. PUNCH_ACK proves that packets pass in both directions,
 // and Punch returns its source. A PUNCH from an unknown address adds that
 // address: a NAT may give the peer a port the server has not seen.
-func Punch(conn net.PacketConn, peerAddr netip.AddrPort, roomCode string) (*PeerConn, netip.AddrPort, error) {
-	pc := &PeerConn{PacketConn: conn, roomCode: roomCode, verified: make(map[netip.AddrPort]bool)}
-	targets := []netip.AddrPort{unmap(peerAddr)}
+//
+// Candidates may include a private address that this machine has too, such as
+// a container bridge, so packets that come back to their sender are ignored.
+func Punch(conn net.PacketConn, candidates []netip.AddrPort, roomCode string) (*PeerConn, netip.AddrPort, error) {
+	pc := newPeerConn(conn, roomCode)
+	targets := slices.Clone(candidates[:min(len(candidates), maxPunchAddrs)])
 	buf := make([]byte, maxMessageSize+1)
 	defer conn.SetReadDeadline(time.Time{})
 
@@ -89,6 +94,15 @@ func Punch(conn net.PacketConn, peerAddr netip.AddrPort, roomCode string) (*Peer
 	return nil, netip.AddrPort{}, errors.Join(ErrNoDirectPath, sendErr)
 }
 
+func newPeerConn(conn net.PacketConn, roomCode string) *PeerConn {
+	return &PeerConn{
+		PacketConn: conn,
+		roomCode:   roomCode,
+		session:    rand.Text(),
+		verified:   make(map[netip.AddrPort]bool),
+	}
+}
+
 // ReadFrom hides signaling from RUDP.
 func (c *PeerConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 	for {
@@ -113,7 +127,7 @@ func (c *PeerConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 // handleSignal answers PUNCH and returns the type of a valid peer message.
 func (c *PeerConn) handleSignal(buf []byte, source netip.AddrPort) messageType {
 	var m message
-	if len(buf) > maxMessageSize || json.Unmarshal(buf, &m) != nil || m.RoomCode != c.roomCode {
+	if len(buf) > maxMessageSize || json.Unmarshal(buf, &m) != nil || m.RoomCode != c.roomCode || m.Session == c.session {
 		return ""
 	}
 	if m.Type != punch && m.Type != punchAck {
@@ -131,7 +145,7 @@ func (c *PeerConn) handleSignal(buf []byte, source netip.AddrPort) messageType {
 }
 
 func (c *PeerConn) send(t messageType, to netip.AddrPort) error {
-	wire, err := json.Marshal(message{Type: t, RoomCode: c.roomCode})
+	wire, err := json.Marshal(message{Type: t, RoomCode: c.roomCode, Session: c.session})
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", t, err)
 	}

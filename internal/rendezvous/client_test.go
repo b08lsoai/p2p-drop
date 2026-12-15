@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -56,12 +57,12 @@ func TestJoinRoomRetriesAndChecksPeerReply(t *testing.T) {
 		{from, `{"type":"PEER","room_code":"OTHER","peer_addr":"127.0.0.1:8002"}`},
 		{from, `{"type":"PEER","room_code":"ROOMCODE","peer_addr":"127.0.0.1"}`},
 		{from, `{"type":"PEER","room_code":"ROOMCODE","peer_addr":"127.0.0.1:0"}`},
-		{from, `{"type":"PEER","room_code":"ROOMCODE","peer_addr":"[::1]:8002"}`},
+		{from, `{"type":"PEER","room_code":"ROOMCODE","peer_addr":"[::1]:8002","local_addrs":["192.168.1.2:8002","8.8.8.8:53"]}`},
 	}}
 
 	addr, err := JoinRoom(conn, serverAddr, " roomcode ")
-	want := netip.MustParseAddrPort("[::1]:8002")
-	if err != nil || addr != want {
+	want := []netip.AddrPort{netip.MustParseAddrPort("[::1]:8002"), netip.MustParseAddrPort("192.168.1.2:8002")}
+	if err != nil || !slices.Equal(addr, want) {
 		t.Fatalf("JoinRoom returned address %v, want %v, error %v", addr, want, err)
 	}
 	if len(conn.outgoing) != 2 {
@@ -77,7 +78,7 @@ func TestJoinRoomRetriesAndChecksPeerReply(t *testing.T) {
 func TestJoinRoomRejectsEmptyCode(t *testing.T) {
 	conn := &roomTestConn{}
 	serverAddr := netip.MustParseAddrPort("127.0.0.1:9000")
-	if addr, err := JoinRoom(conn, serverAddr, ""); err == nil || addr.IsValid() || len(conn.outgoing) != 0 {
+	if addr, err := JoinRoom(conn, serverAddr, ""); err == nil || addr != nil || len(conn.outgoing) != 0 {
 		t.Fatalf("empty code returned address %v, error %v, sent %d requests", addr, err, len(conn.outgoing))
 	}
 }
@@ -138,3 +139,5 @@ func (c *roomTestConn) SetReadDeadline(deadline time.Time) error {
 	c.deadlines = append(c.deadlines, deadline)
 	return nil
 }
+
+func (c *roomTestConn) LocalAddr() net.Addr { return nil }

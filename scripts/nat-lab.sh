@@ -7,9 +7,11 @@
 #                                            +-- internet -- server 203.0.113.1
 #   sender   10.0.2.2 -- natB 203.0.113.12 --+
 #
-# Usage: scripts/nat-lab.sh [cone|symmetric] [cone|symmetric] [netem options]
+# Usage: scripts/nat-lab.sh [cone|symmetric] [cone|symmetric|same] [netem options]
 #   NAT types of the receiver and the sender, for example:
 #   scripts/nat-lab.sh cone symmetric delay 25ms loss 5%
+# With "same" the sender sits in the LAN of the receiver, behind one router that
+# does not support hairpinning.
 # FILE_SIZE sets the file size in bytes, 1000000 by default.
 set -euo pipefail
 
@@ -73,7 +75,22 @@ home() {
 	fi
 }
 home receiver natA 10.0.1 203.0.113.11 "$receiver_nat"
-home sender natB 10.0.2 203.0.113.12 "$sender_nat"
+if [[ $sender_nat == same ]]; then
+	# Turn the router's LAN port into a switch with both clients.
+	ip -n natA link add sw type bridge
+	ip -n natA addr flush dev lan
+	ip -n natA link set lan master sw
+	ip link add eth0 netns sender type veth peer name lan2 netns natA
+	ip -n natA link set lan2 master sw up
+	ip -n natA addr add 10.0.1.1/24 dev sw
+	ip -n natA link set sw up
+	ip netns exec natA iptables -I FORWARD -i sw -j ACCEPT
+	ip -n sender addr add 10.0.1.3/24 dev eth0
+	ip -n sender link set eth0 up
+	ip -n sender route add default via 10.0.1.1
+else
+	home sender natB 10.0.2 203.0.113.12 "$sender_nat"
+fi
 
 cd "$NAT_LAB_DIR"
 head -c "${FILE_SIZE:-1000000}" /dev/urandom >in.bin
