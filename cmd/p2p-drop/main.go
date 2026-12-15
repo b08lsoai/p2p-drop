@@ -48,11 +48,15 @@ func run(args []string) error {
 func runServe(args []string) error {
 	flags := flag.NewFlagSet("p2p-drop serve", flag.ContinueOnError)
 	listenAddr := flags.String("listen", defaultServerAddr, "UDP address for room signaling")
+	relayMiB := flags.Int64("relay-limit", rendezvous.DefaultRelayLimit>>20, "MiB each room may send through the relay, 0 disables it")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("serve: unexpected argument %q", flags.Arg(0))
+	}
+	if *relayMiB < 0 || *relayMiB > 1<<40 {
+		return errors.New("serve: -relay-limit is out of range")
 	}
 
 	conn, err := net.ListenPacket("udp", *listenAddr)
@@ -62,7 +66,7 @@ func runServe(args []string) error {
 	defer conn.Close()
 
 	fmt.Printf("Rendezvous listening on %s\n", conn.LocalAddr())
-	return rendezvous.Serve(conn)
+	return rendezvous.Serve(conn, *relayMiB<<20)
 }
 
 func runSend(args []string) error {

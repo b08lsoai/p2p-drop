@@ -13,6 +13,7 @@
 # With "same" the sender sits in the LAN of the receiver, behind one router that
 # does not support hairpinning.
 # FILE_SIZE sets the file size in bytes, 1000000 by default.
+# RELAY_LIMIT sets the relay limit of the server in MiB, 0 disables the relay.
 set -euo pipefail
 
 if [[ -z ${NAT_LAB_DIR:-} ]]; then
@@ -95,7 +96,7 @@ fi
 cd "$NAT_LAB_DIR"
 head -c "${FILE_SIZE:-1000000}" /dev/urandom >in.bin
 echo "NAT: receiver $receiver_nat, sender $sender_nat; netem: ${netem[*]:-none}"
-ip netns exec internet ./p2p-drop serve -listen 203.0.113.1:9000 &
+ip netns exec internet ./p2p-drop serve -listen 203.0.113.1:9000 ${RELAY_LIMIT:+-relay-limit "$RELAY_LIMIT"} &
 sleep 0.3
 ip netns exec receiver ./p2p-drop receive -server 203.0.113.1:9000 -out out.bin >receiver.log 2>&1 &
 receiver=$!

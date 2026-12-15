@@ -14,7 +14,7 @@ import (
 	"p2p-drop/internal/secure"
 )
 
-// sendToRoom joins a room by code and sends the file over a direct path.
+// sendToRoom joins a room by code and sends the file directly or over the relay.
 func sendToRoom(filePath, listenAddr, serverAddr, code string) error {
 	invite, err := rendezvous.ParseInvite(code)
 	if err != nil {
@@ -36,15 +36,15 @@ func sendToRoom(filePath, listenAddr, serverAddr, code string) error {
 	}
 	defer conn.Close()
 
-	candidates, err := rendezvous.JoinRoom(conn, server, invite.RoomCode)
+	peer, err := rendezvous.JoinRoom(conn, server, invite.RoomCode)
 	if err != nil {
 		return fmt.Errorf("join room: %w", err)
 	}
-	direct, peer, err := connect(conn, candidates, invite, secure.Sender)
+	peerConn, peerAddr, err := connect(conn, server, peer, invite, secure.Sender)
 	if err != nil {
 		return err
 	}
-	if err := upload.Send(direct, net.UDPAddrFromAddrPort(peer)); err != nil {
+	if err := upload.Send(peerConn, net.UDPAddrFromAddrPort(peerAddr)); err != nil {
 		return err
 	}
 	fmt.Printf("Sent %s\n", filePath)
@@ -77,11 +77,11 @@ func receiveFromRoom(outputPath, listenAddr, serverAddr string) error {
 	}
 	invite := rendezvous.Invite{RoomCode: room.Code, Secret: secret}
 	fmt.Printf("Code: %s\nWaiting for the sender\n", invite)
-	candidates, err := rendezvous.WaitPeer(conn, server, room)
+	peer, err := rendezvous.WaitPeer(conn, server, room)
 	if err != nil {
 		return fmt.Errorf("wait for sender: %w", err)
 	}
-	direct, _, err := connect(conn, candidates, invite, secure.Receiver)
+	peerConn, _, err := connect(conn, server, peer, invite, secure.Receiver)
 	if err != nil {
 		return err
 	}
@@ -91,20 +91,24 @@ func receiveFromRoom(outputPath, listenAddr, serverAddr string) error {
 		return err
 	}
 	// The sender is already connected, so START must arrive soon.
-	if err := direct.SetReadDeadline(time.Now().Add(rudp.IdleTimeout)); err != nil {
+	if err := peerConn.SetReadDeadline(time.Now().Add(rudp.IdleTimeout)); err != nil {
 		return errors.Join(fmt.Errorf("set START deadline: %w", err), file.Close(), os.Remove(outputPath))
 	}
-	return receiveFile(direct, file, outputPath)
+	return receiveFile(peerConn, file, outputPath)
 }
 
-func connect(conn net.PacketConn, candidates []netip.AddrPort, invite rendezvous.Invite, role secure.Role) (*rendezvous.PeerConn, netip.AddrPort, error) {
-	fmt.Printf("Connecting to %v\n", candidates)
-	direct, peer, err := rendezvous.Punch(conn, candidates, invite, role)
+func connect(conn net.PacketConn, server netip.AddrPort, peer rendezvous.Peer, invite rendezvous.Invite, role secure.Role) (*rendezvous.PeerConn, netip.AddrPort, error) {
+	fmt.Printf("Connecting to %v\n", peer.Candidates)
+	peerConn, addr, err := rendezvous.Punch(conn, peer, invite, role)
 	if err != nil {
 		return nil, netip.AddrPort{}, fmt.Errorf("connect to peer: %w", err)
 	}
-	fmt.Printf("Connected directly to %s\n", peer)
-	return direct, peer, nil
+	if addr == server {
+		fmt.Printf("No direct path, using the relay at %s\n", addr)
+	} else {
+		fmt.Printf("Connected directly to %s\n", addr)
+	}
+	return peerConn, addr, nil
 }
 
 // openRoomSocket opens the one socket used for the server and the peer. A NAT
@@ -118,5 +122,6 @@ func openRoomSocket(listenAddr, serverAddr string) (net.PacketConn, netip.AddrPo
 	if err != nil {
 		return nil, netip.AddrPort{}, fmt.Errorf("open UDP socket: %w", err)
 	}
-	return conn, server.AddrPort(), nil
+	addr := server.AddrPort()
+	return conn, netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()), nil
 }

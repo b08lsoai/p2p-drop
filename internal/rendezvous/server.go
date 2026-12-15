@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/netip"
 	"time"
+
+	"p2p-drop/internal/secure"
 )
 
 const (
@@ -29,6 +31,11 @@ type room struct {
 
 	receiverLocal []netip.AddrPort
 	senderLocal   []netip.AddrPort
+
+	receiverToken, senderToken string
+	receiverReady, senderReady bool
+	relayed                    int64 // Bytes forwarded in both directions.
+	limitReported              bool
 }
 
 type response struct {
@@ -37,15 +44,18 @@ type response struct {
 }
 
 type server struct {
-	rooms           map[string]room
+	rooms           map[string]*room
 	codesByReceiver map[netip.AddrPort]string
+	codesBySender   map[netip.AddrPort]string
+	relayLimit      int64
 	lastSweep       time.Time
 	limiter         rateLimiter
 }
 
-// Serve handles signaling on an open UDP socket, which the caller owns.
-func Serve(conn net.PacketConn) error {
-	var s server
+// Serve handles signaling and relaying on an open UDP socket, which the caller
+// owns. Each room may relay up to relayLimit bytes; zero disables the relay.
+func Serve(conn net.PacketConn, relayLimit int64) error {
+	s := server{relayLimit: relayLimit}
 	// The extra byte lets us detect truncated oversized datagrams.
 	buf := make([]byte, maxMessageSize+1)
 	for {
@@ -66,6 +76,12 @@ func Serve(conn net.PacketConn) error {
 		}
 		now := time.Now()
 		s.sweep(now)
+		if secure.IsSealed(buf[:n]) {
+			if err := s.relay(conn, buf[:n], source, now); err != nil {
+				return closedOr(err)
+			}
+			continue
+		}
 		// No reply here: answering a flood would only double it.
 		if !s.limiter.allow(source.Addr(), now) {
 			continue
@@ -95,21 +111,62 @@ func Serve(conn net.PacketConn) error {
 			if request.RoomCode != "" {
 				replies = s.handleJoin(request.RoomCode, source, local)
 			}
+		case relay:
+			s.handleRelay(request.RoomCode, request.RelayToken, source)
+		case punch, punchAck:
+			if err := s.relay(conn, buf[:n], source, now); err != nil {
+				return closedOr(err)
+			}
 		}
-		for _, reply := range replies {
-			wire, err := json.Marshal(reply.message)
-			if err != nil {
-				return fmt.Errorf("encode %s: %w", reply.message.Type, err)
-			}
-			if _, err := conn.WriteTo(wire, net.UDPAddrFromAddrPort(reply.to)); err != nil {
-				if errors.Is(err, net.ErrClosed) {
-					return nil
-				}
-				// One unreachable client must not stop the server for the others.
-				log.Printf("send %s to %v: %v", reply.message.Type, reply.to, err)
-			}
+		if err := sendAll(conn, replies); err != nil {
+			return closedOr(err)
 		}
 	}
+}
+
+// relay forwards one datagram unchanged to the other client of the room.
+func (s *server) relay(conn net.PacketConn, datagram []byte, from netip.AddrPort, now time.Time) error {
+	to, notices, ok := s.forward(from, len(datagram))
+	if !ok {
+		return sendAll(conn, notices)
+	}
+	_, r := s.roomOf(from)
+	r.lastSeen = now
+	return send(conn, datagram, to)
+}
+
+func sendAll(conn net.PacketConn, replies []response) error {
+	for _, reply := range replies {
+		wire, err := json.Marshal(reply.message)
+		if err != nil {
+			return fmt.Errorf("encode %s: %w", reply.message.Type, err)
+		}
+		if err := send(conn, wire, reply.to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// send returns an error only if the socket is closed. One unreachable client
+// must not stop the server for the others.
+func send(conn net.PacketConn, datagram []byte, to netip.AddrPort) error {
+	_, err := conn.WriteTo(datagram, net.UDPAddrFromAddrPort(to))
+	if errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	if err != nil {
+		log.Printf("send to %v: %v", to, err)
+	}
+	return nil
+}
+
+// closedOr treats a closed socket as a normal stop.
+func closedOr(err error) error {
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 // sweep drops rooms whose clients sent nothing for roomTimeout and idle rate limits.
@@ -127,7 +184,11 @@ func (s *server) sweep(now time.Time) {
 }
 
 func (s *server) removeRoom(code string) {
-	delete(s.codesByReceiver, s.rooms[code].receiverAddr)
+	r := s.rooms[code]
+	delete(s.codesByReceiver, r.receiverAddr)
+	if s.codesBySender[r.senderAddr] == code {
+		delete(s.codesBySender, r.senderAddr)
+	}
 	delete(s.rooms, code)
 }
 
@@ -142,7 +203,6 @@ func (s *server) handleCreate(from netip.AddrPort, session string, local []netip
 		r := s.rooms[code]
 		if r.session == session {
 			r.lastSeen = time.Now()
-			s.rooms[code] = r
 			return message{Type: created, RoomCode: code}, nil
 		}
 		// The receiver was restarted. Its old room could still name an old sender.
@@ -152,8 +212,9 @@ func (s *server) handleCreate(from netip.AddrPort, session string, local []netip
 		return message{}, errors.New("too many rooms")
 	}
 	if s.rooms == nil {
-		s.rooms = make(map[string]room)
+		s.rooms = make(map[string]*room)
 		s.codesByReceiver = make(map[netip.AddrPort]string)
+		s.codesBySender = make(map[netip.AddrPort]string)
 	}
 
 	var random [5]byte // Encodes to eight Base32 characters.
@@ -166,7 +227,7 @@ func (s *server) handleCreate(from netip.AddrPort, session string, local []netip
 			continue
 		}
 
-		s.rooms[code] = room{session: session, lastSeen: time.Now(), receiverAddr: from, receiverLocal: local}
+		s.rooms[code] = &room{session: session, lastSeen: time.Now(), receiverAddr: from, receiverLocal: local, receiverToken: rand.Text(), senderToken: rand.Text()}
 		s.codesByReceiver[from] = code
 		return message{Type: created, RoomCode: code}, nil
 	}
@@ -176,11 +237,14 @@ func (s *server) handleCreate(from netip.AddrPort, session string, local []netip
 // or an ERROR for the client that cannot join.
 func (s *server) handleJoin(code string, from netip.AddrPort, local []netip.AddrPort) []response {
 	r, exists := s.rooms[code]
-	if !from.IsValid() || from.Port() == 0 || from == r.receiverAddr {
+	if !from.IsValid() || from.Port() == 0 {
 		return nil
 	}
 	if !exists {
 		return []response{errorResponse(from, code, roomNotFound)}
+	}
+	if from == r.receiverAddr {
+		return nil
 	}
 	// A repeated JOIN from the same sender can request both replies again.
 	if r.senderAddr.IsValid() && r.senderAddr != from {
@@ -190,25 +254,25 @@ func (s *server) handleJoin(code string, from netip.AddrPort, local []netip.Addr
 	r.senderAddr = from
 	r.senderLocal = local
 	r.lastSeen = time.Now()
-	s.rooms[code] = r
+	s.codesBySender[from] = code
 	return []response{
 		r.peerForReceiver(code),
 		r.peerForSender(code),
 	}
 }
 
-func (r room) peerForReceiver(code string) response {
-	return peerResponse(r.receiverAddr, r.senderAddr, r.senderLocal, code)
+func (r *room) peerForReceiver(code string) response {
+	return peerResponse(r.receiverAddr, r.senderAddr, r.senderLocal, code, r.receiverToken)
 }
 
-func (r room) peerForSender(code string) response {
-	return peerResponse(r.senderAddr, r.receiverAddr, r.receiverLocal, code)
+func (r *room) peerForSender(code string) response {
+	return peerResponse(r.senderAddr, r.receiverAddr, r.receiverLocal, code, r.senderToken)
 }
 
 // peerResponse reveals private addresses only to a client behind the same
 // external IP. For anyone else they are useless and expose the home network.
-func peerResponse(to, other netip.AddrPort, local []netip.AddrPort, code string) response {
-	m := message{Type: peer, RoomCode: code, PeerAddr: other.String()}
+func peerResponse(to, other netip.AddrPort, local []netip.AddrPort, code, token string) response {
+	m := message{Type: peer, RoomCode: code, PeerAddr: other.String(), RelayToken: token}
 	if to.Addr() == other.Addr() {
 		for _, addr := range local {
 			m.LocalAddrs = append(m.LocalAddrs, addr.String())

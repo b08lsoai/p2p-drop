@@ -23,6 +23,16 @@ var (
 	ErrRoomLost     = errors.New("the server no longer has this room")
 )
 
+// Peer tells Punch how to reach the other client.
+type Peer struct {
+	// Candidates holds the external address first, then private ones if both
+	// clients share a LAN.
+	Candidates []netip.AddrPort
+
+	server     netip.AddrPort
+	relayToken string
+}
+
 // Room identifies a room created by this receiver.
 type Room struct {
 	Code    string
@@ -40,23 +50,22 @@ func CreateRoom(conn net.PacketConn, serverAddr netip.AddrPort) (Room, error) {
 	return room, err
 }
 
-// JoinRoom sends JOIN and returns the addresses where the receiver in that room
-// may be reached: the external one first, then private ones on a shared LAN.
-func JoinRoom(conn net.PacketConn, serverAddr netip.AddrPort, roomCode string) ([]netip.AddrPort, error) {
+// JoinRoom sends JOIN and returns the receiver in that room.
+func JoinRoom(conn net.PacketConn, serverAddr netip.AddrPort, roomCode string) (Peer, error) {
 	return requestPeer(conn, serverAddr, message{Type: join, RoomCode: roomCode, LocalAddrs: localAddrs(conn)}, roomCode, signalingAttempts)
 }
 
-// WaitPeer polls for the sender's addresses using the socket that created the room.
-func WaitPeer(conn net.PacketConn, serverAddr netip.AddrPort, room Room) ([]netip.AddrPort, error) {
+// WaitPeer polls for the sender using the socket that created the room.
+func WaitPeer(conn net.PacketConn, serverAddr netip.AddrPort, room Room) (Peer, error) {
 	return requestPeer(conn, serverAddr, message{Type: create, Session: room.session, LocalAddrs: localAddrs(conn)}, room.Code, waitPeerAttempts)
 }
 
-func requestPeer(conn net.PacketConn, serverAddr netip.AddrPort, request message, roomCode string, attempts int) ([]netip.AddrPort, error) {
+func requestPeer(conn net.PacketConn, serverAddr netip.AddrPort, request message, roomCode string, attempts int) (Peer, error) {
 	if roomCode == "" {
-		return nil, errors.New("room code is required")
+		return Peer{}, errors.New("room code is required")
 	}
 
-	var candidates []netip.AddrPort
+	found := Peer{server: unmap(serverAddr)}
 	_, err := requestRoom(conn, serverAddr, request, peer, attempts, func(reply message) (bool, error) {
 		if reply.Type == created && request.Type == create && reply.RoomCode != roomCode {
 			return false, ErrRoomLost // For example, the server was restarted.
@@ -80,10 +89,14 @@ func requestPeer(conn net.PacketConn, serverAddr netip.AddrPort, request message
 		if err != nil || addr.Port() == 0 {
 			return false, nil
 		}
-		candidates = append([]netip.AddrPort{unmap(addr)}, parseLocalAddrs(reply.LocalAddrs)...)
+		found.relayToken = reply.RelayToken
+		found.Candidates = append([]netip.AddrPort{unmap(addr)}, parseLocalAddrs(reply.LocalAddrs)...)
 		return true, nil
 	})
-	return candidates, err
+	if err != nil {
+		return Peer{}, err
+	}
+	return found, nil
 }
 
 // requestRoom repeats a request until check accepts a reply or returns an error.

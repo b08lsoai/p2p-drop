@@ -63,9 +63,13 @@ func TestHandleJoin(t *testing.T) {
 		t.Fatalf("unexpected replies when the receiver joins their own room: %+v", got)
 	}
 
+	r := s.rooms[code]
+	if r.receiverToken == "" || r.senderToken == "" || r.receiverToken == r.senderToken {
+		t.Fatalf("bad relay tokens %q and %q", r.receiverToken, r.senderToken)
+	}
 	want := []response{
-		{to: receiver, message: message{Type: peer, RoomCode: code, PeerAddr: sender.String()}},
-		{to: sender, message: message{Type: peer, RoomCode: code, PeerAddr: receiver.String()}},
+		{to: receiver, message: message{Type: peer, RoomCode: code, PeerAddr: sender.String(), RelayToken: r.receiverToken}},
+		{to: sender, message: message{Type: peer, RoomCode: code, PeerAddr: receiver.String(), RelayToken: r.senderToken}},
 	}
 	if got := s.handleJoin(code, sender, nil); !reflect.DeepEqual(got, want) {
 		t.Fatalf("JOIN replies = %+v, want %+v", got, want)
@@ -89,7 +93,7 @@ func TestServeCreate(t *testing.T) {
 		{addr, request},
 		{addr, request},
 	}}
-	if err := Serve(conn); err != nil {
+	if err := Serve(conn, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(conn.outgoing) != 2 {
@@ -138,7 +142,7 @@ func TestServeJoin(t *testing.T) {
 		)
 	}
 
-	if err := Serve(conn); err != nil {
+	if err := Serve(conn, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(conn.outgoing) != 6 {
@@ -158,6 +162,7 @@ func TestServeJoin(t *testing.T) {
 		if err := json.Unmarshal([]byte(datagram.body), &reply); err != nil {
 			t.Fatal(err)
 		}
+		reply.RelayToken = "" // Random.
 		if datagram.addr.String() != expected.to.String() || !reflect.DeepEqual(reply, expected.message) {
 			t.Fatalf("reply = %+v to %v, want %+v", reply, datagram.addr, expected)
 		}
@@ -212,7 +217,7 @@ func TestServeSurvivesSendError(t *testing.T) {
 		{bad, `{"type":"CREATE"}`},
 		{good, `{"type":"CREATE"}`},
 	}}}
-	if err := Serve(conn); err != nil {
+	if err := Serve(conn, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(conn.outgoing) != 1 || conn.outgoing[0].addr.String() != good.String() {
@@ -306,7 +311,7 @@ func TestServeDropsFlood(t *testing.T) {
 		for range 10 * requestBurst {
 			conn.incoming = append(conn.incoming, testDatagram{addr, `{"type":"CREATE"}`})
 		}
-		if err := Serve(conn); err != nil {
+		if err := Serve(conn, 0); err != nil {
 			t.Fatal(err)
 		}
 		if len(conn.outgoing) != requestBurst {

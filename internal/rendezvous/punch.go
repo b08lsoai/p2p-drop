@@ -18,12 +18,15 @@ import (
 const (
 	punchInterval = 150 * time.Millisecond
 	punchTimeout  = 10 * time.Second
-	maxPunchAddrs = 8 // Bounds how many addresses one peer can make us probe.
+	relayDelay    = 3 * time.Second // Head start for a direct path over the relay.
+	maxPunchAddrs = 8               // Bounds how many addresses one peer can make us probe.
 )
 
 var (
-	// ErrNoDirectPath means that no probe got through in both directions.
-	ErrNoDirectPath = errors.New("no direct path to the peer")
+	// ErrNoPath means that no probe got through, directly or over the relay.
+	ErrNoPath = errors.New("no path to the peer")
+	// ErrRelayLimit means that the server refuses to relay more data.
+	ErrRelayLimit = errors.New("the relay limit for this room is used up")
 	// ErrWrongSecret means that the peer answers but has another secret.
 	ErrWrongSecret = errors.New("the peer has a different secret: check the code")
 )
@@ -41,9 +44,10 @@ type PeerConn struct {
 	session     *secure.Session
 	wrongSecret bool // Saw a message for this room with a bad MAC.
 	raw         []byte
+	server      netip.AddrPort // Relay; invalid until it is used.
 }
 
-// Punch opens a direct path to the peer through NAT. Both clients call it at
+// Punch opens a path to the peer through NAT. Both clients call it at
 // about the same time, using the sockets they used for room signaling.
 //
 // Every punchInterval it sends PUNCH to each known address. The first one opens
@@ -51,15 +55,28 @@ type PeerConn struct {
 // and Punch returns its source. A PUNCH from an unknown address adds that
 // address: a NAT may give the peer a port the server has not seen.
 //
+// After relayDelay without success it also sends PUNCH through the server, so
+// that clients behind symmetric NATs still connect. The returned address is then
+// the address of the server.
+//
 // PUNCH and PUNCH_ACK also exchange the random IDs that session keys depend on.
 // Their MAC proves that the author knows the secret from the invitation.
-func Punch(conn net.PacketConn, candidates []netip.AddrPort, invite Invite, role secure.Role) (*PeerConn, netip.AddrPort, error) {
+func Punch(conn net.PacketConn, peer Peer, invite Invite, role secure.Role) (*PeerConn, netip.AddrPort, error) {
 	pc := newPeerConn(conn, invite, role)
-	targets := slices.Clone(candidates[:min(len(candidates), maxPunchAddrs)])
+	targets := slices.Clone(peer.Candidates[:min(len(peer.Candidates), maxPunchAddrs)])
+	began := time.Now()
 	defer conn.SetReadDeadline(time.Time{})
 
 	var sendErr error
-	for end := time.Now().Add(punchTimeout); time.Now().Before(end); {
+	for time.Since(began) < punchTimeout {
+		if peer.server.IsValid() && time.Since(began) >= relayDelay {
+			pc.server = peer.server
+			for _, err := range []error{pc.requestRelay(peer.relayToken), pc.signal(punch, peer.server)} {
+				if err != nil {
+					sendErr = err
+				}
+			}
+		}
 		for _, target := range targets {
 			// A candidate may be unreachable while others still work.
 			if err := pc.signal(punch, target); err != nil {
@@ -84,7 +101,7 @@ func Punch(conn net.PacketConn, candidates []netip.AddrPort, invite Invite, role
 				// our PUNCH_ACK was lost. It will repeat this packet.
 				return pc, source, nil
 			case punch:
-				if len(targets) < maxPunchAddrs && !slices.Contains(targets, source) {
+				if source != peer.server && len(targets) < maxPunchAddrs && !slices.Contains(targets, source) {
 					targets = append(targets, source)
 					if err := pc.signal(punch, source); err != nil {
 						sendErr = err
@@ -96,7 +113,7 @@ func Punch(conn net.PacketConn, candidates []netip.AddrPort, invite Invite, role
 	if pc.wrongSecret {
 		return nil, netip.AddrPort{}, ErrWrongSecret
 	}
-	return nil, netip.AddrPort{}, errors.Join(ErrNoDirectPath, sendErr)
+	return nil, netip.AddrPort{}, errors.Join(ErrNoPath, sendErr)
 }
 
 func newPeerConn(conn net.PacketConn, invite Invite, role secure.Role) *PeerConn {
@@ -159,7 +176,13 @@ func (c *PeerConn) next() (messageType, []byte, net.Addr, error) {
 		}
 
 		var m message
-		if json.Unmarshal(datagram, &m) != nil || !c.accept(m) {
+		if json.Unmarshal(datagram, &m) != nil {
+			continue
+		}
+		if m.Type == failed && m.Reason == relayLimit && source == c.server && m.RoomCode == c.invite.RoomCode {
+			return "", nil, from, ErrRelayLimit
+		}
+		if !c.accept(m) {
 			continue
 		}
 		if m.Type == punch {
@@ -202,6 +225,10 @@ func (c *PeerConn) accept(m message) bool {
 	return m.Session == c.peerID
 }
 
+func (c *PeerConn) requestRelay(token string) error {
+	return c.send(message{Type: relay, RoomCode: c.invite.RoomCode, RelayToken: token}, c.server)
+}
+
 func (c *PeerConn) signal(t messageType, to netip.AddrPort) error {
 	m := message{Type: t, RoomCode: c.invite.RoomCode, Session: c.id}
 	if t == punchAck {
@@ -211,12 +238,16 @@ func (c *PeerConn) signal(t messageType, to netip.AddrPort) error {
 	if m.MAC, err = c.mac(m, c.role); err != nil {
 		return err
 	}
+	return c.send(m, to)
+}
+
+func (c *PeerConn) send(m message, to netip.AddrPort) error {
 	wire, err := json.Marshal(m)
 	if err != nil {
-		return fmt.Errorf("encode %s: %w", t, err)
+		return fmt.Errorf("encode %s: %w", m.Type, err)
 	}
 	if _, err := c.PacketConn.WriteTo(wire, net.UDPAddrFromAddrPort(to)); err != nil {
-		return fmt.Errorf("send %s to %v: %w", t, to, err)
+		return fmt.Errorf("send %s to %v: %w", m.Type, to, err)
 	}
 	return nil
 }

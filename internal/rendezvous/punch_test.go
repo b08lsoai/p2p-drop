@@ -28,7 +28,7 @@ var testInvite = Invite{RoomCode: "ROOMCODE", Secret: secure.Secret{1, 2, 3}}
 func startPunch(conn net.PacketConn, peer netip.AddrPort, role secure.Role) <-chan punchResult {
 	result := make(chan punchResult, 1)
 	go func() {
-		pc, addr, err := Punch(conn, []netip.AddrPort{peer}, testInvite, role)
+		pc, addr, err := Punch(conn, Peer{Candidates: []netip.AddrPort{peer}}, testInvite, role)
 		result <- punchResult{pc, addr, err}
 	}()
 	return result
@@ -48,7 +48,7 @@ func listen(t *testing.T) (net.PacketConn, netip.AddrPort) {
 // The whole path: room, punching with losses on both sides, and a file.
 func TestRoomTransfer(t *testing.T) {
 	serverConn, serverAddr := listen(t)
-	go Serve(serverConn)
+	go Serve(serverConn, 0)
 	rawReceiver, receiverAddr := listen(t)
 	rawSender, senderAddr := listen(t)
 	var tap wiretap
@@ -60,11 +60,11 @@ func TestRoomTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	peerOfSender, err := JoinRoom(senderConn, serverAddr, room.Code)
-	if err != nil || len(peerOfSender) != 1 || peerOfSender[0] != receiverAddr {
+	if err != nil || len(peerOfSender.Candidates) != 1 || peerOfSender.Candidates[0] != receiverAddr {
 		t.Fatalf("JoinRoom = %v, %v, want %v", peerOfSender, err, receiverAddr)
 	}
 	peerOfReceiver, err := WaitPeer(receiverConn, serverAddr, room)
-	if err != nil || len(peerOfReceiver) != 1 || peerOfReceiver[0] != senderAddr {
+	if err != nil || len(peerOfReceiver.Candidates) != 1 || peerOfReceiver.Candidates[0] != senderAddr {
 		t.Fatalf("WaitPeer = %v, %v, want %v", peerOfReceiver, err, senderAddr)
 	}
 
@@ -164,11 +164,11 @@ func TestPunchIgnoresItself(t *testing.T) {
 	b, bAddr := listen(t)
 	go func() {
 		time.Sleep(3 * punchInterval)
-		if pc, _, err := Punch(b, []netip.AddrPort{bAddr, aAddr}, testInvite, secure.Sender); err == nil {
+		if pc, _, err := Punch(b, Peer{Candidates: []netip.AddrPort{bAddr, aAddr}}, testInvite, secure.Sender); err == nil {
 			pc.ReadFrom(make([]byte, maxMessageSize+1))
 		}
 	}()
-	_, peer, err := Punch(a, []netip.AddrPort{aAddr, bAddr}, testInvite, secure.Receiver)
+	_, peer, err := Punch(a, Peer{Candidates: []netip.AddrPort{aAddr, bAddr}}, testInvite, secure.Receiver)
 	if err != nil || peer != bAddr {
 		t.Fatalf("connected to %v, error %v, want %v", peer, err, bAddr)
 	}
@@ -239,9 +239,9 @@ func TestPunchTimesOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn := &silentConn{}
 		began := time.Now()
-		_, _, err := Punch(conn, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:8002")}, testInvite, secure.Sender)
-		if !errors.Is(err, ErrNoDirectPath) {
-			t.Fatalf("error = %v, want ErrNoDirectPath", err)
+		_, _, err := Punch(conn, Peer{Candidates: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:8002")}}, testInvite, secure.Sender)
+		if !errors.Is(err, ErrNoPath) {
+			t.Fatalf("error = %v, want ErrNoPath", err)
 		}
 		if elapsed := time.Since(began); elapsed < punchTimeout || elapsed > punchTimeout+punchInterval {
 			t.Fatalf("gave up after %v, want %v", elapsed, punchTimeout)
