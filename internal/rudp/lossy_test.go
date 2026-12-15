@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// packetGap separates datagrams sent at the same instant, as a real link would.
+// Without it their delivery timers fire together, in random order.
+const packetGap = time.Microsecond
+
 // link describes one direction of a simulated network path.
 type link struct {
 	loss      float64       // Probability of dropping a datagram.
@@ -32,6 +36,7 @@ type lossyConn struct {
 	link     link // Faults applied to datagrams sent from this end.
 	rng      *rand.Rand
 	sent     int
+	lastSlot time.Time // When the link finished sending the latest datagram.
 	incoming chan datagram
 	deadline time.Time
 }
@@ -61,7 +66,12 @@ func (c *lossyConn) WriteTo(buf []byte, _ net.Addr) (int, error) {
 	}
 	d := datagram{from: c.addr, body: append([]byte(nil), buf...)}
 	for range copies {
-		delay := c.link.delay
+		slot := time.Now()
+		if next := c.lastSlot.Add(packetGap); next.After(slot) {
+			slot = next
+		}
+		c.lastSlot = slot
+		delay := time.Until(slot) + c.link.delay
 		if c.link.jitter > 0 {
 			delay += time.Duration(c.rng.Int64N(int64(c.link.jitter)))
 		}

@@ -20,6 +20,10 @@ const (
 	minWindowSize     = 2
 	maxWindowSize     = sackBits
 
+	// reorderThreshold is how many later packets must be confirmed before
+	// an unconfirmed one is considered lost rather than reordered.
+	reorderThreshold = 3
+
 	// idleTimeout ends a transfer when the peer stays silent this long.
 	idleTimeout = 15 * time.Second
 )
@@ -30,13 +34,20 @@ type sender struct {
 	file       *os.File
 	transferID [16]byte
 	fileSize   uint64
+	rtt        rttEstimator
+	sendCount  uint64 // DATA packets sent so far, including retries.
 }
 
 // pendingChunk tracks a DATA packet until an ACK confirms it.
 type pendingChunk struct {
 	seq      uint32    // Chunk index in the file.
 	wire     []byte    // Encoded packet reused for every retry.
+	order    uint64    // Position of the most recent send among all DATA sends.
+	sentAt   time.Time // Time of the most recent send.
 	deadline time.Time // ACK deadline for the most recent send.
+	resent   bool      // Sent more than once, so its RTT is ambiguous.
+	skipped  int       // Packets sent later but already confirmed.
+	lost     bool      // Waiting to be sent again; not in flight.
 }
 
 type congestionWindow struct {
@@ -57,8 +68,8 @@ func (w *congestionWindow) onAck(base, newlyConfirmed uint32) {
 	}
 }
 
-func (w *congestionWindow) onTimeout(base, next uint32) {
-	// Treat timeouts among the same outstanding chunks as one loss episode.
+func (w *congestionWindow) onLoss(base, next uint32) {
+	// Treat losses among the same outstanding chunks as one episode.
 	if base < w.recoveryEnd {
 		return
 	}
@@ -69,7 +80,7 @@ func (w *congestionWindow) onTimeout(base, next uint32) {
 
 // Send transfers one file and waits for DONE. The caller owns the socket and file.
 func Send(conn net.PacketConn, peer net.Addr, file *os.File) error {
-	s := sender{conn: conn, peer: peer, file: file}
+	s := sender{conn: conn, peer: peer, file: file, rtt: newRTTEstimator()}
 	if err := s.startTransfer(); err != nil {
 		return err
 	}
@@ -85,23 +96,30 @@ func (s *sender) startTransfer() error {
 	if err != nil {
 		return err
 	}
+	began := time.Now()
 	_, err = s.sendAndWait(p, startAttempts, replyTimeout, func(reply packet) bool {
 		return reply.kind == ready && reply.seq == 0 && len(reply.body) == 0
 	})
 	if err != nil {
 		return fmt.Errorf("START handshake: %w", err)
 	}
+	// A reply before the first retry gives an unambiguous RTT sample.
+	if elapsed := time.Since(began); elapsed < replyTimeout {
+		s.rtt.observe(elapsed)
+	}
 	return nil
 }
 
 // sendChunks sends file data and returns once all chunks are acknowledged.
-// The window starts at the first unacknowledged chunk and grows with new
-// confirmations. ACK and SACK remove confirmed entries from pending, and
-// the window slides past contiguous confirmed chunks.
 //
-// A timeout shrinks the congestion window once per loss episode. The sender
-// retries the earliest expired chunk within the current window. Retries have
-// no per-chunk limit: the transfer fails only after idleTimeout without an ACK.
+// The congestion window limits packets in flight: sent, not confirmed, and not
+// considered lost. A chunk is lost when its retransmission timeout expires or
+// when reorderThreshold packets sent after it are confirmed (fast retransmit).
+// Lost chunks are sent again before new ones. New chunks stay within sackBits
+// of the first unacknowledged one, because SACK cannot describe more.
+//
+// Retries have no per-chunk limit: the transfer fails only after idleTimeout
+// without an ACK.
 func (s *sender) sendChunks() error {
 	if s.file == nil {
 		return errors.New("send DATA: input file is not open")
@@ -112,54 +130,64 @@ func (s *sender) sendChunks() error {
 		return nil
 	}
 
-	fileBuf := make([]byte, chunkSize)
 	replyBuf := make([]byte, datagramSize+1)
 	pending := make(map[uint32]*pendingChunk, initialWindowSize)
 	window := congestionWindow{size: initialWindowSize}
 	var base, next uint32 // Oldest unacknowledged chunk and next unsent chunk.
+	var lastBackoff time.Time
 	lastAck := time.Now()
 	defer s.conn.SetReadDeadline(time.Time{})
 
 	for base < totalChunks {
 		// Fill the open slots before waiting for another ACK.
-		for next < totalChunks && next-base < window.size {
-			offset := uint64(next) * chunkSize
-			body := fileBuf[:min(chunkSize, s.fileSize-offset)]
-			if _, err := s.file.ReadAt(body, int64(offset)); err != nil {
-				return fmt.Errorf("read chunk %d: %w", next, err)
+		for flying := inFlight(pending); flying < window.size; flying++ {
+			var chunk *pendingChunk
+			if int(flying) < len(pending) {
+				chunk = firstLost(pending)
+			} else {
+				if next == totalChunks || next-base >= sackBits {
+					break
+				}
+				var err error
+				if chunk, err = s.readChunk(next); err != nil {
+					return err
+				}
+				pending[next] = chunk
+				next++
 			}
-			wire, err := marshalPacket(packet{kind: data, transferID: s.transferID, seq: next, body: body})
-			if err != nil {
-				return err
-			}
-			chunk := &pendingChunk{seq: next, wire: wire}
 			if err := s.sendData(chunk); err != nil {
 				return err
 			}
-			pending[next] = chunk
-			next++
 		}
 
-		// Chunks beyond a shrunken window wait until it slides forward.
-		earliest := pending[base]
+		deadline := lastAck.Add(idleTimeout)
 		for _, chunk := range pending {
-			if chunk.seq-base < window.size && chunk.deadline.Before(earliest.deadline) {
-				earliest = chunk
+			if !chunk.lost && chunk.deadline.Before(deadline) {
+				deadline = chunk.deadline
 			}
 		}
-		if err := s.conn.SetReadDeadline(earliest.deadline); err != nil {
+		if err := s.conn.SetReadDeadline(deadline); err != nil {
 			return fmt.Errorf("set ACK deadline: %w", err)
 		}
 		reply, err := s.readReply(replyBuf)
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			if time.Since(lastAck) >= idleTimeout {
+			now := time.Now()
+			if now.Sub(lastAck) >= idleTimeout {
 				return fmt.Errorf("send chunk %d: no ACK for %v: %w", base, idleTimeout, os.ErrDeadlineExceeded)
 			}
-			window.onTimeout(base, next)
-			if earliest.seq-base < window.size {
-				if err := s.sendData(earliest); err != nil {
-					return err
+			backOff := false
+			for _, chunk := range pending {
+				if chunk.lost || now.Before(chunk.deadline) {
+					continue
 				}
+				chunk.lost = true
+				window.onLoss(base, next)
+				// Packets sent before the last backoff belong to the same outage.
+				backOff = backOff || chunk.sentAt.After(lastBackoff)
+			}
+			if backOff {
+				s.rtt.backOff()
+				lastBackoff = now
 			}
 			continue
 		}
@@ -173,27 +201,111 @@ func (s *sender) sendChunks() error {
 		}
 		// Even a duplicate ACK proves that the receiver is still there.
 		lastAck = time.Now()
-		var newlyConfirmed uint32
-		for seq := range pending {
-			if ackConfirms(reply, seq) {
-				delete(pending, seq)
-				newlyConfirmed++
-			}
-		}
+		newlyConfirmed := s.confirm(pending, reply, lastAck)
 		// Acknowledgments during recovery complete old work without growing the window.
 		window.onAck(base, newlyConfirmed)
 		for base < next && pending[base] == nil {
 			base++
 		}
+		if markSkipped(pending) {
+			window.onLoss(base, next)
+		}
 	}
 	return nil
+}
+
+// confirm removes chunks covered by an ACK, updates the RTT estimate, and
+// counts for each remaining chunk the confirmed packets sent after it.
+func (s *sender) confirm(pending map[uint32]*pendingChunk, reply packet, now time.Time) uint32 {
+	var confirmed []*pendingChunk
+	for seq, chunk := range pending {
+		if ackConfirms(reply, seq) {
+			confirmed = append(confirmed, chunk)
+			delete(pending, seq)
+		}
+	}
+
+	var latest *pendingChunk
+	ambiguous := false
+	for _, chunk := range confirmed {
+		if chunk.resent {
+			// The ACK may be for an earlier copy, so its order proves nothing.
+			ambiguous = true
+			continue
+		}
+		if latest == nil || chunk.order > latest.order {
+			latest = chunk
+		}
+		for _, other := range pending {
+			if !other.lost && other.order < chunk.order {
+				other.skipped++
+			}
+		}
+	}
+	// One ACK can confirm several chunks if earlier ACKs were lost. Only the
+	// latest send could have triggered it.
+	if latest != nil && !ambiguous {
+		s.rtt.observe(now.Sub(latest.sentAt))
+	}
+	return uint32(len(confirmed))
+}
+
+// markSkipped marks chunks overtaken by enough confirmed packets as lost.
+func markSkipped(pending map[uint32]*pendingChunk) bool {
+	found := false
+	for _, chunk := range pending {
+		if !chunk.lost && chunk.skipped >= reorderThreshold {
+			chunk.lost = true
+			found = true
+		}
+	}
+	return found
+}
+
+func inFlight(pending map[uint32]*pendingChunk) uint32 {
+	var n uint32
+	for _, chunk := range pending {
+		if !chunk.lost {
+			n++
+		}
+	}
+	return n
+}
+
+func firstLost(pending map[uint32]*pendingChunk) *pendingChunk {
+	var first *pendingChunk
+	for _, chunk := range pending {
+		if chunk.lost && (first == nil || chunk.seq < first.seq) {
+			first = chunk
+		}
+	}
+	return first
+}
+
+func (s *sender) readChunk(seq uint32) (*pendingChunk, error) {
+	offset := uint64(seq) * chunkSize
+	body := make([]byte, min(chunkSize, s.fileSize-offset))
+	if _, err := s.file.ReadAt(body, int64(offset)); err != nil {
+		return nil, fmt.Errorf("read chunk %d: %w", seq, err)
+	}
+	wire, err := marshalPacket(packet{kind: data, transferID: s.transferID, seq: seq, body: body})
+	if err != nil {
+		return nil, err
+	}
+	return &pendingChunk{seq: seq, wire: wire}, nil
 }
 
 func (s *sender) sendData(chunk *pendingChunk) error {
 	if _, err := s.conn.WriteTo(chunk.wire, s.peer); err != nil {
 		return fmt.Errorf("send chunk %d: %w", chunk.seq, err)
 	}
-	chunk.deadline = time.Now().Add(replyTimeout)
+	s.sendCount++
+	chunk.resent = chunk.order != 0
+	chunk.order = s.sendCount
+	chunk.sentAt = time.Now()
+	chunk.deadline = chunk.sentAt.Add(s.rtt.rto)
+	chunk.skipped = 0
+	chunk.lost = false
 	return nil
 }
 

@@ -126,6 +126,74 @@ func TestReceiverWaitsForSender(t *testing.T) {
 	})
 }
 
+// One lost chunk must cost about one RTT, not a retransmission timeout.
+func TestFastRetransmit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = 10 * time.Millisecond
+		run := func(drop int) (time.Duration, int) {
+			in, out, _ := testFiles(t, 100*chunkSize)
+			a, b := newLossyPair(link{delay: delay}, link{delay: delay}, 1)
+			received := make(chan error, 1)
+			go func() { received <- Receive(b, out) }()
+			began := time.Now()
+			if err := Send(&dropConn{lossyConn: a, drop: drop}, b.addr, in); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			elapsed := time.Since(began)
+			if err := <-received; err != nil {
+				t.Fatalf("Receive: %v", err)
+			}
+			return elapsed, a.sent
+		}
+		clean, cleanSent := run(0)
+		lossy, lossySent := run(50)
+		if extra := lossy - clean; extra >= minRTO/2 {
+			t.Fatalf("one lost chunk added %v", extra)
+		}
+		// dropConn hides the lost packet from a.sent, so one retry makes them equal.
+		if lossySent != cleanSent {
+			t.Fatalf("delivered %d datagrams after a loss, want %d", lossySent, cleanSent)
+		}
+	})
+}
+
+// With an RTT above the initial timeout, the sender must learn the real RTT
+// instead of sending everything twice.
+func TestLongRTTCausesFewSpuriousRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const chunks = 100
+		in, out, _ := testFiles(t, chunks*chunkSize)
+		l := link{delay: 600 * time.Millisecond}
+		a, b := newLossyPair(l, l, 1)
+		received := make(chan error, 1)
+		go func() { received <- Receive(b, out) }()
+		if err := Send(a, b.addr, in); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		if err := <-received; err != nil {
+			t.Fatalf("Receive: %v", err)
+		}
+		// START and FINISH use a fixed 300 ms timer: up to five sends each.
+		if spurious := a.sent - chunks - 10; spurious > 2*initialWindowSize {
+			t.Fatalf("sent %d extra DATA packets", spurious)
+		}
+	})
+}
+
+// dropConn loses exactly one datagram, counted from 1.
+type dropConn struct {
+	*lossyConn
+	drop, writes int
+}
+
+func (c *dropConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
+	c.writes++
+	if c.writes == c.drop {
+		return len(buf), nil
+	}
+	return c.lossyConn.WriteTo(buf, addr)
+}
+
 // outageConn drops everything written during a time interval.
 type outageConn struct {
 	*lossyConn

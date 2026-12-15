@@ -24,12 +24,12 @@ func TestCongestionWindowGrowsWithNewConfirmations(t *testing.T) {
 
 func TestCongestionWindowReducesOncePerLossEpisode(t *testing.T) {
 	window := congestionWindow{size: 8, confirmed: 7}
-	window.onTimeout(3, 11)
+	window.onLoss(3, 11)
 	if window.size != 4 || window.confirmed != 0 {
 		t.Fatalf("window = %+v after timeout, want size 4 and no credit", window)
 	}
 
-	window.onTimeout(4, 11)
+	window.onLoss(4, 11)
 	window.onAck(4, 4)
 	if window.size != 4 || window.confirmed != 0 {
 		t.Fatalf("window changed during recovery: %+v", window)
@@ -40,8 +40,8 @@ func TestCongestionWindowReducesOncePerLossEpisode(t *testing.T) {
 		t.Fatalf("window size = %d, want 5 after recovery", window.size)
 	}
 
-	window.onTimeout(11, 16)
-	window.onTimeout(16, 18)
+	window.onLoss(11, 16)
+	window.onLoss(16, 18)
 	if window.size != minWindowSize {
 		t.Fatalf("window size = %d, want minimum %d", window.size, minWindowSize)
 	}
