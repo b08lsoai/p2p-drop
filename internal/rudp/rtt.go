@@ -5,7 +5,7 @@ import "time"
 const (
 	initialRTO = time.Second // RFC 6298 value used before the first sample.
 	minRTO     = 200 * time.Millisecond
-	maxRTO     = 2 * time.Second // Leaves several probes within idleTimeout.
+	maxRTO     = 2 * time.Second // Leaves several probes within IdleTimeout.
 )
 
 // rttEstimator computes the retransmission timeout as described in RFC 6298.

@@ -74,8 +74,8 @@ func TestTransferStopsWhenPathDies(t *testing.T) {
 		if err := <-received; !errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatalf("Receive error = %v, want a timeout", err)
 		}
-		if elapsed := time.Since(began); elapsed < idleTimeout || elapsed > idleTimeout+time.Second {
-			t.Fatalf("gave up after %v, want about %v", elapsed, idleTimeout)
+		if elapsed := time.Since(began); elapsed < IdleTimeout || elapsed > IdleTimeout+time.Second {
+			t.Fatalf("gave up after %v, want about %v", elapsed, IdleTimeout)
 		}
 		if !a.deadline.IsZero() || !b.deadline.IsZero() {
 			t.Fatal("read deadline was not cleared")
@@ -83,14 +83,14 @@ func TestTransferStopsWhenPathDies(t *testing.T) {
 	})
 }
 
-// An outage shorter than idleTimeout must not break the transfer.
+// An outage shorter than IdleTimeout must not break the transfer.
 func TestTransferSurvivesOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		in, out, want := testFiles(t, 256<<10)
 		// START and the first chunks pass, then the sender's path goes down.
 		a, b := newLossyPair(link{delay: 10 * time.Millisecond}, link{delay: 10 * time.Millisecond}, 1)
 		path := &outageConn{lossyConn: a, from: time.Now().Add(50 * time.Millisecond)}
-		path.until = path.from.Add(idleTimeout - 2*time.Second)
+		path.until = path.from.Add(IdleTimeout - 2*time.Second)
 		received := make(chan error, 1)
 		go func() { received <- Receive(b, out) }()
 

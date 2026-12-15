@@ -80,12 +80,18 @@ func marshalPacket(p packet) ([]byte, error) {
 	return buf, nil
 }
 
+// IsPacket reports whether a datagram looks like RUDP of any version. It lets
+// other protocols share the socket and does not validate the packet.
+func IsPacket(buf []byte) bool {
+	return len(buf) >= 2 && buf[0] == magic0 && buf[1] == magic1
+}
+
 func unmarshalPacket(buf []byte) (packet, error) {
 	if len(buf) < headerSize || len(buf) > datagramSize {
 		return packet{}, fmt.Errorf("packet length is %d bytes, want %d–%d", len(buf), headerSize, datagramSize)
 	}
 
-	if buf[0] != magic0 || buf[1] != magic1 {
+	if !IsPacket(buf) {
 		return packet{}, errors.New("datagram is not an RUDP packet")
 	}
 	if buf[2] != version {

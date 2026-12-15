@@ -24,8 +24,8 @@ const (
 	// an unconfirmed one is considered lost rather than reordered.
 	reorderThreshold = 3
 
-	// idleTimeout ends a transfer when the peer stays silent this long.
-	idleTimeout = 15 * time.Second
+	// IdleTimeout ends a transfer when the peer stays silent this long.
+	IdleTimeout = 15 * time.Second
 )
 
 type sender struct {
@@ -36,6 +36,37 @@ type sender struct {
 	fileSize   uint64
 	rtt        rttEstimator
 	sendCount  uint64 // DATA packets sent so far, including retries.
+	start      packet // Prepared START.
+}
+
+// Upload is a hashed file that is ready to be sent once.
+type Upload struct {
+	s sender
+}
+
+// Prepare hashes the file. Hashing a large file takes long enough for a NAT to
+// forget an idle path, so do it before connecting to the peer.
+func Prepare(file *os.File) (*Upload, error) {
+	u := &Upload{s: sender{file: file, rtt: newRTTEstimator()}}
+	var err error
+	u.s.start, err = u.s.prepareStart()
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// Send transfers the file and waits for DONE. The caller owns the socket and file.
+func (u *Upload) Send(conn net.PacketConn, peer net.Addr) error {
+	s := &u.s
+	s.conn, s.peer = conn, peer
+	if err := s.startTransfer(); err != nil {
+		return err
+	}
+	if err := s.sendChunks(); err != nil {
+		return err
+	}
+	return s.finishTransfer()
 }
 
 // pendingChunk tracks a DATA packet until an ACK confirms it.
@@ -78,26 +109,19 @@ func (w *congestionWindow) onLoss(base, next uint32) {
 	w.recoveryEnd = next
 }
 
-// Send transfers one file and waits for DONE. The caller owns the socket and file.
+// Send prepares and transfers one file.
 func Send(conn net.PacketConn, peer net.Addr, file *os.File) error {
-	s := sender{conn: conn, peer: peer, file: file, rtt: newRTTEstimator()}
-	if err := s.startTransfer(); err != nil {
+	u, err := Prepare(file)
+	if err != nil {
 		return err
 	}
-	if err := s.sendChunks(); err != nil {
-		return err
-	}
-	return s.finishTransfer()
+	return u.Send(conn, peer)
 }
 
 // startTransfer sends START up to ten times, waiting up to 300 ms for READY each time.
 func (s *sender) startTransfer() error {
-	p, err := s.prepareStart()
-	if err != nil {
-		return err
-	}
 	began := time.Now()
-	_, err = s.sendAndWait(p, startAttempts, replyTimeout, func(reply packet) bool {
+	_, err := s.sendAndWait(s.start, startAttempts, replyTimeout, func(reply packet) bool {
 		return reply.kind == ready && reply.seq == 0 && len(reply.body) == 0
 	})
 	if err != nil {
@@ -118,7 +142,7 @@ func (s *sender) startTransfer() error {
 // Lost chunks are sent again before new ones. New chunks stay within sackBits
 // of the first unacknowledged one, because SACK cannot describe more.
 //
-// Retries have no per-chunk limit: the transfer fails only after idleTimeout
+// Retries have no per-chunk limit: the transfer fails only after IdleTimeout
 // without an ACK.
 func (s *sender) sendChunks() error {
 	if s.file == nil {
@@ -160,7 +184,7 @@ func (s *sender) sendChunks() error {
 			}
 		}
 
-		deadline := lastAck.Add(idleTimeout)
+		deadline := lastAck.Add(IdleTimeout)
 		for _, chunk := range pending {
 			if !chunk.lost && chunk.deadline.Before(deadline) {
 				deadline = chunk.deadline
@@ -172,8 +196,8 @@ func (s *sender) sendChunks() error {
 		reply, err := s.readReply(replyBuf)
 		if errors.Is(err, os.ErrDeadlineExceeded) {
 			now := time.Now()
-			if now.Sub(lastAck) >= idleTimeout {
-				return fmt.Errorf("send chunk %d: no ACK for %v: %w", base, idleTimeout, os.ErrDeadlineExceeded)
+			if now.Sub(lastAck) >= IdleTimeout {
+				return fmt.Errorf("send chunk %d: no ACK for %v: %w", base, IdleTimeout, os.ErrDeadlineExceeded)
 			}
 			backOff := false
 			for _, chunk := range pending {

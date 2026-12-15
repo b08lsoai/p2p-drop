@@ -27,8 +27,8 @@ type receiver struct {
 
 // Receive handles one transfer on a listening UDP socket. The caller owns
 // the socket and the empty file, which must be open for reading and writing.
-// It waits for START indefinitely, then fails if the sender goes silent for
-// idleTimeout before the final check.
+// It waits for START until the read deadline set by the caller, if any, then fails if the sender goes silent for
+// IdleTimeout before the final check.
 func Receive(conn net.PacketConn, file *os.File) error {
 	if file == nil {
 		return errors.New("receive file: output file is not open")
@@ -49,7 +49,7 @@ func Receive(conn net.PacketConn, file *os.File) error {
 				return nil
 			}
 			if errors.Is(err, os.ErrDeadlineExceeded) {
-				return fmt.Errorf("receive file: no data from sender for %v: %w", idleTimeout, err)
+				return fmt.Errorf("receive file: no data from sender for %v: %w", IdleTimeout, err)
 			}
 			return fmt.Errorf("read UDP datagram: %w", err)
 		}
@@ -91,7 +91,7 @@ func Receive(conn net.PacketConn, file *os.File) error {
 			finished = true
 			continue
 		}
-		if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+		if err := conn.SetReadDeadline(time.Now().Add(IdleTimeout)); err != nil {
 			return fmt.Errorf("set idle deadline: %w", err)
 		}
 	}
