@@ -16,6 +16,7 @@ const (
 	defaultSendAddr     = "127.0.0.1:8001"
 	defaultReceiverAddr = "127.0.0.1:8002"
 	defaultServerAddr   = "127.0.0.1:9000"
+	anyAddr             = ":0"
 )
 
 func main() {
@@ -68,7 +69,9 @@ func runSend(args []string) error {
 	flags := flag.NewFlagSet("p2p-drop send", flag.ContinueOnError)
 	filePath := flags.String("file", "", "file to send")
 	listenAddr := flags.String("listen", defaultSendAddr, "local UDP address")
-	peerAddr := flags.String("peer", defaultReceiverAddr, "receiver UDP address")
+	peerAddr := flags.String("peer", defaultReceiverAddr, "receiver UDP address for a transfer without a server")
+	serverAddr := flags.String("server", "", "room server UDP address")
+	code := flags.String("code", "", "room code printed by the receiver")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -77,6 +80,18 @@ func runSend(args []string) error {
 	}
 	if *filePath == "" {
 		return errors.New("send: -file is required")
+	}
+	if (*serverAddr == "") != (*code == "") {
+		return errors.New("send: -server and -code must be used together")
+	}
+	if *serverAddr != "" {
+		if isSet(flags, "peer") {
+			return errors.New("send: -peer cannot be combined with -server")
+		}
+		if !isSet(flags, "listen") {
+			*listenAddr = anyAddr
+		}
+		return sendToRoom(*filePath, *listenAddr, *serverAddr, *code)
 	}
 
 	peer, err := net.ResolveUDPAddr("udp", *peerAddr)
@@ -109,6 +124,7 @@ func runReceive(args []string) error {
 	flags := flag.NewFlagSet("p2p-drop receive", flag.ContinueOnError)
 	outputPath := flags.String("out", "", "path for the received file")
 	listenAddr := flags.String("listen", defaultReceiverAddr, "local UDP address")
+	serverAddr := flags.String("server", "", "room server UDP address")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -118,6 +134,12 @@ func runReceive(args []string) error {
 	if *outputPath == "" {
 		return errors.New("receive: -out is required")
 	}
+	if *serverAddr != "" {
+		if !isSet(flags, "listen") {
+			*listenAddr = anyAddr
+		}
+		return receiveFromRoom(*outputPath, *listenAddr, *serverAddr)
+	}
 
 	conn, err := net.ListenPacket("udp", *listenAddr)
 	if err != nil {
@@ -125,19 +147,37 @@ func runReceive(args []string) error {
 	}
 	defer conn.Close()
 
-	// O_EXCL protects an existing output file from being overwritten.
-	file, err := os.OpenFile(*outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	file, err := createOutput(*outputPath)
 	if err != nil {
-		return fmt.Errorf("create output file: %w", err)
+		return err
 	}
 	fmt.Printf("Listening on %s\n", conn.LocalAddr())
+	return receiveFile(conn, file, *outputPath)
+}
 
+// createOutput uses O_EXCL to protect an existing file from being overwritten.
+func createOutput(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create output file: %w", err)
+	}
+	return file, nil
+}
+
+// receiveFile closes the file and removes it if the transfer fails.
+func receiveFile(conn net.PacketConn, file *os.File, path string) error {
 	if err := rudp.Receive(conn, file); err != nil {
-		return errors.Join(err, file.Close(), os.Remove(*outputPath))
+		return errors.Join(err, file.Close(), os.Remove(path))
 	}
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("close output file: %w", err)
 	}
-	fmt.Printf("Received %s\n", *outputPath)
+	fmt.Printf("Received %s\n", path)
 	return nil
+}
+
+func isSet(flags *flag.FlagSet, name string) bool {
+	found := false
+	flags.Visit(func(f *flag.Flag) { found = found || f.Name == name })
+	return found
 }
