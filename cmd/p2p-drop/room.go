@@ -40,15 +40,12 @@ func sendToRoom(filePath, listenAddr, serverAddr, code string) error {
 	if err != nil {
 		return fmt.Errorf("join room: %w", err)
 	}
+	fmt.Println("✓ Room joined")
 	peerConn, peerAddr, err := connect(conn, server, peer, invite, secure.Sender)
 	if err != nil {
 		return err
 	}
-	if err := upload.Send(peerConn, net.UDPAddrFromAddrPort(peerAddr)); err != nil {
-		return err
-	}
-	fmt.Printf("Sent %s\n", filePath)
-	return nil
+	return sendFile(peerConn, net.UDPAddrFromAddrPort(peerAddr), upload, filePath)
 }
 
 // receiveFromRoom creates a room, prints its code, and receives one file.
@@ -76,11 +73,13 @@ func receiveFromRoom(outputPath, listenAddr, serverAddr string) error {
 		return fmt.Errorf("create room: %w", err)
 	}
 	invite := rendezvous.Invite{RoomCode: room.Code, Secret: secret}
+	fmt.Println("✓ Room created")
 	fmt.Printf("Code: %s\nWaiting for the sender\n", invite)
 	peer, err := rendezvous.WaitPeer(conn, server, room)
 	if err != nil {
 		return fmt.Errorf("wait for sender: %w", err)
 	}
+	fmt.Println("✓ Sender joined")
 	peerConn, _, err := connect(conn, server, peer, invite, secure.Receiver)
 	if err != nil {
 		return err
@@ -98,16 +97,17 @@ func receiveFromRoom(outputPath, listenAddr, serverAddr string) error {
 }
 
 func connect(conn net.PacketConn, server netip.AddrPort, peer rendezvous.Peer, invite rendezvous.Invite, role secure.Role) (*rendezvous.PeerConn, netip.AddrPort, error) {
-	fmt.Printf("Connecting to %v\n", peer.Candidates)
+	fmt.Println("Connecting to peer…")
 	peerConn, addr, err := rendezvous.Punch(conn, peer, invite, role)
 	if err != nil {
 		return nil, netip.AddrPort{}, fmt.Errorf("connect to peer: %w", err)
 	}
 	if addr == server {
-		fmt.Printf("No direct path, using the relay at %s\n", addr)
+		fmt.Printf("✓ Relay connection established (%s)\n", addr)
 	} else {
-		fmt.Printf("Connected directly to %s\n", addr)
+		fmt.Printf("✓ Direct connection established (%s)\n", addr)
 	}
+	fmt.Println("✓ Encryption enabled (AES-256-GCM)")
 	return peerConn, addr, nil
 }
 

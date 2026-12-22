@@ -36,7 +36,17 @@ type sender struct {
 	fileSize   uint64
 	rtt        rttEstimator
 	sendCount  uint64 // DATA packets sent so far, including retries.
+	ackedBytes uint64 // Unique file bytes confirmed by ACK or SACK.
 	start      packet // Prepared START.
+}
+
+// Progress counts unique file bytes acknowledged by the sender's peer or
+// written by the receiver. Only the sender knows RTT, Window and Retransmits.
+type Progress struct {
+	Bytes, Total uint64
+	RTT          time.Duration
+	Window       uint32
+	Retransmits  uint64
 }
 
 // Upload is a hashed file that is ready to be sent once.
@@ -58,12 +68,17 @@ func Prepare(file *os.File) (*Upload, error) {
 
 // Send transfers the file and waits for DONE. The caller owns the socket and file.
 func (u *Upload) Send(conn net.PacketConn, peer net.Addr) error {
+	return u.SendWithProgress(conn, peer, nil)
+}
+
+// SendWithProgress reports DATA progress synchronously. Success still requires DONE.
+func (u *Upload) SendWithProgress(conn net.PacketConn, peer net.Addr, report func(Progress)) error {
 	s := &u.s
 	s.conn, s.peer = conn, peer
 	if err := s.startTransfer(); err != nil {
 		return err
 	}
-	if err := s.sendChunks(); err != nil {
+	if err := s.sendChunks(report); err != nil {
 		return err
 	}
 	return s.finishTransfer()
@@ -144,12 +159,15 @@ func (s *sender) startTransfer() error {
 //
 // Retries have no per-chunk limit: the transfer fails only after IdleTimeout
 // without an ACK.
-func (s *sender) sendChunks() error {
+func (s *sender) sendChunks(report func(Progress)) error {
 	if s.file == nil {
 		return errors.New("send DATA: input file is not open")
 	}
 
 	totalChunks := chunkCount(s.fileSize)
+	if report != nil {
+		report(Progress{Total: s.fileSize, Window: initialWindowSize, RTT: s.rtt.srtt})
+	}
 	if totalChunks == 0 {
 		return nil
 	}
@@ -234,6 +252,13 @@ func (s *sender) sendChunks() error {
 		if markSkipped(pending) {
 			window.onLoss(base, next)
 		}
+		if report != nil {
+			report(Progress{
+				Bytes: s.ackedBytes, Total: s.fileSize,
+				RTT: s.rtt.srtt, Window: window.size,
+				Retransmits: s.sendCount - uint64(next),
+			})
+		}
 	}
 	return nil
 }
@@ -244,6 +269,7 @@ func (s *sender) confirm(pending map[uint32]*pendingChunk, reply packet, now tim
 	var confirmed []*pendingChunk
 	for seq, chunk := range pending {
 		if ackConfirms(reply, seq) {
+			s.ackedBytes += uint64(len(chunk.wire) - headerSize)
 			confirmed = append(confirmed, chunk)
 			delete(pending, seq)
 		}

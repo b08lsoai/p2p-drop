@@ -7,10 +7,49 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+// Drop the middle chunk. The one-byte tail arrives first, including a duplicate.
+func TestProgressCountsUniqueBytes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const size = 2*chunkSize + 1
+		in, out, _ := testFiles(t, size)
+		a, b := newLossyPair(link{delay: time.Millisecond, duplicate: 1}, link{delay: time.Millisecond}, 1)
+		upload, err := Prepare(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var written, confirmed []uint64
+		received := make(chan error, 1)
+		go func() {
+			received <- ReceiveWithProgress(b, out, func(p Progress) {
+				written = append(written, p.Bytes)
+			})
+		}()
+		var last Progress
+		err = upload.SendWithProgress(&dropConn{lossyConn: a, drop: 3}, b.addr, func(p Progress) {
+			confirmed = append(confirmed, p.Bytes)
+			last = p
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-received; err != nil {
+			t.Fatal(err)
+		}
+		want := []uint64{0, chunkSize, chunkSize + 1, size}
+		if !slices.Equal(written, want) || !slices.Equal(slices.Compact(confirmed), want) {
+			t.Fatalf("written %v, confirmed %v, want %v", written, confirmed, want)
+		}
+		if last.Total != size || last.Retransmits != 1 || last.RTT <= 0 || last.Window != 2 {
+			t.Fatalf("unexpected sender metrics: %+v", last)
+		}
+	})
+}
 
 func TestTransferOverFaultyNetwork(t *testing.T) {
 	const ms = time.Millisecond

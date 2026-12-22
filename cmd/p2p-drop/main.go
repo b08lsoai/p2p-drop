@@ -117,11 +117,12 @@ func runSend(args []string) error {
 	}
 	defer conn.Close()
 
-	if err := rudp.Send(conn, peer, file); err != nil {
+	upload, err := rudp.Prepare(file)
+	if err != nil {
 		return err
 	}
-	fmt.Printf("Sent %s\n", *filePath)
-	return nil
+	fmt.Printf("Direct UDP to %s (unencrypted)\n", peer)
+	return sendFile(conn, peer, upload, *filePath)
 }
 
 func runReceive(args []string) error {
@@ -156,6 +157,7 @@ func runReceive(args []string) error {
 		return err
 	}
 	fmt.Printf("Listening on %s\n", conn.LocalAddr())
+	fmt.Println("Direct UDP (unencrypted)")
 	return receiveFile(conn, file, *outputPath)
 }
 
@@ -168,14 +170,28 @@ func createOutput(path string) (*os.File, error) {
 	return file, nil
 }
 
+func sendFile(conn net.PacketConn, peer net.Addr, upload *rudp.Upload, path string) error {
+	fmt.Printf("\nSending %s\n", path)
+	var progress progressBar
+	if err := upload.SendWithProgress(conn, peer, progress.update); err != nil {
+		return err
+	}
+	fmt.Println("✓ SHA-256 verified by receiver")
+	fmt.Printf("Sent %s\n", path)
+	return nil
+}
+
 // receiveFile closes the file and removes it if the transfer fails.
 func receiveFile(conn net.PacketConn, file *os.File, path string) error {
-	if err := rudp.Receive(conn, file); err != nil {
+	fmt.Printf("\nReceiving %s\n", path)
+	var progress progressBar
+	if err := rudp.ReceiveWithProgress(conn, file, progress.update); err != nil {
 		return errors.Join(err, file.Close(), os.Remove(path))
 	}
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("close output file: %w", err)
 	}
+	fmt.Println("✓ SHA-256 verified")
 	fmt.Printf("Received %s\n", path)
 	return nil
 }

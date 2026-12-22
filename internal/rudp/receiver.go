@@ -18,6 +18,7 @@ type receiver struct {
 	active      bool
 	transferID  [16]byte
 	fileSize    uint64
+	written     uint64 // Includes chunks written ahead of a gap.
 	fileHash    [sha256.Size]byte
 	next        uint32              // First missing chunk.
 	savedAhead  map[uint32]struct{} // Indexes already written beyond next.
@@ -30,6 +31,11 @@ type receiver struct {
 // It waits for START until the read deadline set by the caller, if any, then fails if the sender goes silent for
 // IdleTimeout before the final check.
 func Receive(conn net.PacketConn, file *os.File) error {
+	return ReceiveWithProgress(conn, file, nil)
+}
+
+// ReceiveWithProgress reports the file size and each new write after replying to the sender.
+func ReceiveWithProgress(conn net.PacketConn, file *os.File, report func(Progress)) error {
 	if file == nil {
 		return errors.New("receive file: output file is not open")
 	}
@@ -61,6 +67,7 @@ func Receive(conn net.PacketConn, file *os.File) error {
 		if err != nil {
 			continue
 		}
+		wasActive, previousBytes := r.active, r.written
 		reply, shouldReply, err := r.handlePacket(p)
 		if err != nil {
 			return err
@@ -79,6 +86,9 @@ func Receive(conn net.PacketConn, file *os.File) error {
 		}
 		if _, err := conn.WriteTo(wire, peer); err != nil {
 			return fmt.Errorf("send UDP reply: %w", err)
+		}
+		if report != nil && (!wasActive || r.written != previousBytes) {
+			report(Progress{Bytes: r.written, Total: r.fileSize})
 		}
 		if finished {
 			continue
@@ -161,6 +171,7 @@ func (r *receiver) handleData(p packet) (packet, bool, error) {
 	if _, err := r.file.WriteAt(p.body, int64(offset)); err != nil {
 		return packet{}, false, fmt.Errorf("write chunk %d: %w", p.seq, err)
 	}
+	r.written += uint64(len(p.body))
 
 	if p.seq == r.next {
 		r.next++
